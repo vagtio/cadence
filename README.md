@@ -36,16 +36,21 @@
 - **渐进流播放**：点下播放 0.5–0.6 秒出声，不等整首下完；缓冲不足自动暂停、够了继续
 - **原生音频链**：`AVAudioPlayerNode → 10 段 EQ → 变速变调 → mixer`，保留 EQ 与 0.5–2.0x 变速
 - **四平台 + 自动换源**：搜索、取链、歌词；取链失败时自动在其它平台（QQ ↔ 网易云优先）匹配同曲并切换播放/下载，连续切歌会取消旧请求
-- **下载 + 批量导入**：支持粘贴网易云 / QQ / 酷狗 / 酷我歌单链接（或分享文本、txt / m3u / csv 列表）批量下载，同时下载 1–6 首可调；MP3 / FLAC / M4A 把**封面和歌词内嵌进单个文件**（ID3v2.3 / Vorbis comment + PICTURE / iTunes 标签），设置里可额外保存同名 `.lrc`/封面图片
+- **下载 + 批量导入**：支持粘贴网易云 / QQ / 酷狗 / 酷我歌单链接（或分享文本、txt / m3u / csv 列表）批量下载，同时下载 1–6 首可调；搜索结果可多选批量下载；MP3 / FLAC / M4A 把**封面和歌词内嵌进单个文件**（ID3v2.3 / Vorbis comment + PICTURE / iTunes 标签），设置里可额外保存同名 `.lrc`/封面图片
+- **下载完整性校验**：下载先落临时文件；识别 HTML / JSON 错误页，按真实时长与码率拦截 10–30 秒试听片段，校验通过后才改名入库
+- **本地曲库 + 本地播放**：下载完成的歌曲自动记入曲库（JSON 持久化，重启保留），支持筛选、Finder 定位、删除与文件丢失提示；可拖入或「播放文件…」导入本地音频，读取内嵌标签 / 封面 / 歌词与同名 `.lrc`，引用原路径离线播放
+- **正在播放页 + 滚动歌词**：大封面与自动跟随的同步歌词，点击任意歌词跳转，可一键回到当前行
+- **播放模式**：列表循环 / 单曲循环 / 随机播放，播完自动续播；底部播放条一键切换
+- **更准的跨源匹配**：跨源歌词与封面按「标题归一化 + 时长差 ≤ 8 秒」校验，封面支持 iTunes 兜底并校验图片魔数
 - **桌面歌词**：无边框 `NSPanel`，非激活、全空间常驻、位置记忆、当前行高亮
 - **菜单栏常驻**：关窗口不退出，菜单里能播放/切歌/唤回窗口
-- **macOS 细节**：媒体键、控制中心进度可拖、`⌘1/2/3` 切栏、窗口与偏好记忆
+- **macOS 细节**：媒体键、控制中心进度可拖、`⌘1–5` 切栏、窗口与偏好记忆
 
 ## 安装
 
 ### 下载安装包（Apple Silicon）
 
-1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-2.1-arm64.dmg`
+1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-2.2-arm64.dmg`
 2. 打开 DMG，把 Cadence 拖到旁边的 Applications
 3. **首次打开若被系统拦截**：右键点 App → 打开（ad-hoc 签名，未公证）
 
@@ -96,7 +101,7 @@ Cadence **不分发音源脚本**。第一次打开是空态，需要一份 LX �
 | 单击 / 双击列表行 | 选中 / 播放 |
 | `空格` | 播放 / 暂停 |
 | `⌘D` | 下载选中歌曲（未选中时下载正在播放的） |
-| `⌘1` `⌘2` `⌘3` | 搜索 / 下载 / 音源 |
+| `⌘1` `⌘2` `⌘3` `⌘4` `⌘5` | 搜索 / 下载 / 音源 / 曲库 / 正在播放 |
 | `⌘⇧L` | 显示 / 隐藏桌面歌词 |
 | `⌘0` | 从菜单栏唤回主窗口 |
 | `⌘,` | 设置 |
@@ -122,7 +127,10 @@ Cadence **不分发音源脚本**。第一次打开是空态，需要一份 LX �
 | `Sources/Cadence/Platforms.swift` | 四平台搜索 / 歌词 / 封面 |
 | `Sources/Cadence/AutoSwitch.swift` | 跨平台换源：并发搜索 + 曲目打分匹配 |
 | `Sources/Cadence/PlaylistImporter.swift` | 歌单链接 / 文本列表解析（网易云 / QQ / 酷狗 / 酷我） |
-| `Sources/Cadence/DownloadManager.swift` | 队列、并发（1–6）、进度 |
+| `Sources/Cadence/DownloadManager.swift` | 队列、并发（1–6）、进度、下载完整性校验 |
+| `Sources/Cadence/Library.swift` | 本地曲库（JSON 持久化）与本地文件导入 |
+| `Sources/Cadence/LibraryView.swift` | 曲库页与「正在播放」歌词页 |
+| `Sources/Cadence/MediaProbe.swift` | 音频/图片魔数嗅探、时长探测、本地标签与歌词读取、下载校验 |
 | `Sources/Cadence/MetadataWriter.swift` | 封面与歌词内嵌：MP3 ID3v2.3 / FLAC Vorbis+PICTURE / M4A iTunes 标签 |
 | `Sources/Cadence/Views.swift` | SwiftUI 界面 |
 | `Sources/Cadence/SelfTest.swift` | 无界面自检与截图 |
@@ -170,7 +178,7 @@ QMUSIC_SOURCE=<script.js> .build/debug/Cadence --selftest
 
 | 参数 | 作用 |
 |---|---|
-| `--snapshot out.png` | 离屏渲染真实界面（主窗口 / 音源 / 下载 / 歌词浮窗 / 控件探针） |
+| `--snapshot out.png` | 离屏渲染真实界面（搜索 / 正在播放 / 曲库 / 下载 / 音源 / 歌词浮窗 / 控件探针） |
 | `--idle-probe` | 观察音源引擎的闲置释放与内存 |
 | `--inspect file.mp3` | 用 AVFoundation 读回标签，验证内嵌封面与歌词 |
 | `--window-test` | 验证「关窗不退出 + 菜单栏唤回」 |
@@ -184,6 +192,7 @@ QMUSIC_SOURCE=<script.js> .build/debug/Cadence --selftest
 | `--download-test` | 端到端验证下载后 FLAC 单文件内嵌且无散落文件 |
 | `--playlist-test` | 验证四平台歌单解析与批量下载准备流程 |
 | `--audio-test` | 验证懒加载音频图后本地播放正常推进 |
+| `--library-test` | 验证下载校验（错误页/试听片段）、本地标签与歌词读取、曲库持久化与本地播放 |
 ## 常见问题
 
 **打不开，提示无法验证开发者？**
@@ -221,13 +230,15 @@ Cadence 把 LX 音乐当作**协议来源**，而不是代码来源：
 - `musicInfo` 字段：按 `toOldMusicInfo` 的旧结构（`songmid` / `hash` / `rid` / `strMediaMid` /
   `copyrightId` / `albumId` …）构造，第三方脚本无需修改
 - 交互借鉴：主备音源回退、独立的桌面歌词窗口、按平台分下载目录
+- 本地曲库、正在播放歌词页、播放模式、批量勾选下载、下载校验与跨源匹配思路参考 [RuiC-MusicDock](https://github.com/HRuiCcc/RuiC-MusicDock)（MIT）
 
 本仓库**不包含**上述任何项目的源代码，也**不分发音源脚本**。上游以 Apache-2.0 发布，
 本项目按派生作品处理，同样使用 Apache-2.0，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
 
 ## 路线图
 
-- [ ] 曲库 / 歌单 / 播放历史（SQLite 持久化）
+- [x] 本地曲库与本地文件播放（JSON 持久化）
+- [ ] 歌单管理 / 播放历史
 - [ ] seek 使用 Range 请求，拖动不必等顺序下载
 - [ ] KRC 逐字歌词
 - [ ] Developer ID 签名与公证

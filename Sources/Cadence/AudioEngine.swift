@@ -20,6 +20,8 @@ final class AudioEngine: NSObject, ObservableObject {
   @Published private(set) var duration: TimeInterval = 0
   @Published private(set) var position: TimeInterval = 0
   @Published private(set) var progress: Double = 0
+  /// Incremented once when a track drains to the end (drives play mode).
+  @Published private(set) var completionCount = 0
   @Published var volume: Float = (UserDefaults.standard.object(forKey: "playerVolume") as? Float) ?? 0.85 {
     didSet {
       _graph?.playerNode.volume = volume
@@ -72,6 +74,9 @@ final class AudioEngine: NSObject, ObservableObject {
   private var scheduledFrames: AVAudioFramePosition = 0
   private var running = false
   private var eofReached = false
+  private var endedFired = false
+  /// True only for progressive-download temp files, which reset() may delete.
+  private var ownsTempFile = false
   private let stateLock = NSLock()
 
   private let readQueue = DispatchQueue(label: "dev.cadence.player.read", qos: .userInitiated)
@@ -95,6 +100,7 @@ final class AudioEngine: NSObject, ObservableObject {
   func play(url: URL, title: String) {
     loadTask?.cancel()
     reset()
+    ownsTempFile = true
     isLoading = true
     isBuffering = true
     position = 0
@@ -206,6 +212,8 @@ final class AudioEngine: NSObject, ObservableObject {
   private func reset() {
     running = false
     eofReached = false
+    endedFired = false
+    ownsTempFile = false
     loadTask?.cancel()
     loadTask = nil
     download?.cancel()
@@ -215,7 +223,7 @@ final class AudioEngine: NSObject, ObservableObject {
     isPlaying = false
     isLoading = false
     isBuffering = false
-    if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+    if ownsTempFile, let fileURL { try? FileManager.default.removeItem(at: fileURL) }
     fileURL = nil
     fileComplete = false
     stateLock.lock()
@@ -482,6 +490,10 @@ final class AudioEngine: NSObject, ObservableObject {
         DispatchQueue.main.async {
           self.isPlaying = false
           self.stopTicking()
+          if !self.endedFired {
+            self.endedFired = true
+            self.completionCount &+= 1
+          }
         }
       }
       if let downloader = self.download {

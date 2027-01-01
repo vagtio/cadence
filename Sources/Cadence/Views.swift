@@ -7,6 +7,7 @@ extension Platform {
     case .wy: return Color(red: 0.90, green: 0.16, blue: 0.20)
     case .kw: return Color(red: 0.98, green: 0.55, blue: 0.12)
     case .tx: return Color(red: 0.18, green: 0.74, blue: 0.46)
+    case .local: return Color(red: 0.55, green: 0.56, blue: 0.60)
     }
   }
 }
@@ -70,6 +71,7 @@ struct PlatformPicker: View {
 
 struct ContentView: View {
   @EnvironmentObject var state: AppState
+  @EnvironmentObject var library: LibraryStore
   /// Snapshot builds skip the toolbar search field, whose reserved safe area
   /// renders as an empty band when the window toolbar is not part of the capture.
   var isSnapshot = false
@@ -106,7 +108,11 @@ struct ContentView: View {
     List {
       Section("发现") {
         sidebarRow(.search, title: "搜索", symbol: "magnifyingglass")
+        sidebarRow(.nowPlaying, title: "正在播放", symbol: "play.circle")
         sidebarRow(.downloads, title: "下载", symbol: "arrow.down.circle", badge: state.activeDownloadCount)
+      }
+      Section("资料库") {
+        sidebarRow(.library, title: "曲库", symbol: "music.note.list")
       }
       Section("来源") {
         sidebarRow(.sources, title: "音源", symbol: "puzzlepiece.extension")
@@ -189,6 +195,8 @@ struct ContentView: View {
     switch state.section {
     case .downloads: return "下载"
     case .sources: return "音源"
+    case .library: return "曲库"
+    case .nowPlaying: return "正在播放"
     default: return "搜索"
     }
   }
@@ -199,6 +207,10 @@ struct ContentView: View {
       return "\(state.downloadTaskCount) 个任务"
     case .sources:
       return "\(state.loadedSources.count) 个音源"
+    case .library:
+      return "\(library.items.count) 首 · \(String(format: "%.1f MB", Double(library.totalBytes) / 1_048_576))"
+    case .nowPlaying:
+      return state.currentSong?.name ?? ""
     default:
       guard state.currentSong != nil else { return "" }
       return state.audio.isPlaying ? "正在播放" : "已暂停"
@@ -210,6 +222,8 @@ struct ContentView: View {
     switch state.section {
     case .downloads: DownloadsPane()
     case .sources: SourcesPane()
+    case .library: LibraryPane()
+    case .nowPlaying: NowPlayingPane()
     default: SearchPane()
     }
   }
@@ -232,6 +246,13 @@ struct ContentView: View {
     ToolbarItem(placement: .primaryAction) {
       Menu {
         let qualities = downloadQualities
+        if !state.checked.isEmpty {
+          Section("下载选中的 \(state.checked.count) 首") {
+            ForEach(state.availableQualities(for: state.platform), id: \.self) { quality in
+              Button("下载 \(quality)") { state.downloadChecked(quality: quality) }
+            }
+          }
+        }
         if let name = state.selectedSong?.name {
           Section("下载「\(name)」") {
             ForEach(qualities, id: \.self) { quality in
@@ -285,7 +306,14 @@ struct SearchPane: View {
         PlatformPicker(platforms: state.supportedPlatforms, selection: $state.platform)
       }
       Spacer(minLength: 8)
-      if !state.songs.isEmpty && !state.isSearching {
+      if !state.checked.isEmpty {
+        Button("下载选中 \(state.checked.count) 首") {
+          state.downloadChecked(quality: state.quality)
+        }
+        .controlSize(.small)
+        Button("清除") { state.clearChecked() }
+          .controlSize(.small)
+      } else if !state.songs.isEmpty && !state.isSearching {
         Text("\(state.songs.count) 首")
           .font(.system(size: 11).monospacedDigit())
           .foregroundStyle(.secondary)
@@ -318,6 +346,8 @@ struct SearchPane: View {
           isPlaying: state.audio.isPlaying,
           isHovered: ui.hovered == song.id,
           qualities: state.availableQualities(for: song.platform),
+          isChecked: state.checked.contains(song.id),
+          onToggleCheck: { state.toggleChecked(song) },
           onPlay: { state.play(song) },
           onDownload: { quality in state.download(song, quality: quality) }
         )
@@ -459,11 +489,20 @@ struct SongRow: View {
   let isPlaying: Bool
   let isHovered: Bool
   let qualities: [String]
+  var isChecked: Bool = false
+  var onToggleCheck: () -> Void = {}
   let onPlay: () -> Void
   let onDownload: (String) -> Void
 
   var body: some View {
     HStack(spacing: 10) {
+      Button(action: onToggleCheck) {
+        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+          .font(.system(size: 13))
+          .foregroundStyle(isChecked ? Color.accentColor : Color.secondary.opacity(0.55))
+      }
+      .buttonStyle(.borderless)
+      .help(isChecked ? "取消选择" : "选择以便批量下载")
       ArtworkView(song: song, size: 36, corner: 6, autoLoad: true)
 
       VStack(alignment: .leading, spacing: 1) {
@@ -895,6 +934,9 @@ struct PlayerBar: View {
   var body: some View {
     HStack(spacing: 14) {
       ArtworkView(song: state.currentSong, size: 50, corner: 8, autoLoad: true)
+        .contentShape(Rectangle())
+        .onTapGesture { state.section = .nowPlaying }
+        .help("打开正在播放")
 
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
@@ -911,13 +953,15 @@ struct PlayerBar: View {
           .lineLimit(1)
       }
       .frame(width: 216, alignment: .leading)
+      .contentShape(Rectangle())
+      .onTapGesture { state.section = .nowPlaying }
 
       HStack(spacing: 10) {
         Button { state.step(-1) } label: {
           Image(systemName: "backward.fill").font(.system(size: 12))
         }
         .buttonStyle(.borderless)
-        .disabled(state.songs.isEmpty)
+        .disabled(state.currentSong == nil)
 
         Button { audio.toggle() } label: {
           if audio.isLoading {
@@ -941,7 +985,13 @@ struct PlayerBar: View {
           Image(systemName: "forward.fill").font(.system(size: 12))
         }
         .buttonStyle(.borderless)
-        .disabled(state.songs.isEmpty)
+        .disabled(state.currentSong == nil)
+
+        Button { state.cyclePlayMode() } label: {
+          Image(systemName: state.playMode.symbol).font(.system(size: 11))
+        }
+        .buttonStyle(.borderless)
+        .help("播放模式：\(state.playMode.displayName)")
 
         if audio.isBuffering && !audio.isLoading {
           ProgressView().controlSize(.mini).scaleEffect(0.7).help("缓冲中")
@@ -995,7 +1045,7 @@ struct PlayerBar: View {
         Image(systemName: "arrow.down.circle").font(.system(size: 12))
       }
       .buttonStyle(.borderless)
-      .disabled(state.currentSong == nil)
+      .disabled(state.currentSong == nil || state.currentSong?.platform == .local)
       .help("下载当前歌曲")
 
       Toggle(isOn: $state.showLyricPanel) {

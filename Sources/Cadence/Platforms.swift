@@ -1,7 +1,7 @@
 import Foundation
 
-enum Platform: String, CaseIterable, Identifiable, Sendable {
-  case kg, wy, kw, tx
+enum Platform: String, CaseIterable, Identifiable, Sendable, Codable {
+  case kg, wy, kw, tx, local
 
   var id: String { rawValue }
 
@@ -32,6 +32,7 @@ enum MusicSearch {
     case .wy: return try await netease(keyword, limit: limit)
     case .kw: return try await kuwo(keyword, limit: limit)
     case .tx: return try await qq(keyword, limit: limit)
+    case .local: throw SearchError.unavailable("本地文件无需搜索")
     }
   }
 
@@ -230,13 +231,25 @@ enum LyricsAPI {
     case .wy: return try await neteaseRaw(song)
     case .tx: return try await qqRaw(song)
     case .kw: throw SearchError.unavailable("酷我歌词接口不可用")
+    case .local: throw SearchError.unavailable("本地文件歌词走跨源匹配")
     }
   }
 
   /// Matches the track on 网易云 by name + artist and takes that lyric.
   private static func crossSource(_ song: Song) async throws -> Raw {
     let query = song.singer.isEmpty ? song.name : "\(song.name) \(song.singer)"
-    guard let match = try await MusicSearch.search(query, on: .wy, limit: 1).first else {
+    let candidates = try await MusicSearch.search(query, on: .wy, limit: 5)
+    let target = AutoSwitch.normalized(song.name)
+    // RuiC-MusicDock's matching rule: title must match after normalisation and
+    // the durations may differ by at most 8 seconds. Fall back to the scored
+    // matcher so artist/duration mismatches never pull the wrong lyrics.
+    let exact = candidates.first { candidate in
+      guard !target.isEmpty, AutoSwitch.normalized(candidate.name) == target else { return false }
+      if song.duration > 0, candidate.duration > 0,
+         abs(song.duration - candidate.duration) > 8 { return false }
+      return true
+    }
+    guard let match = exact ?? AutoSwitch.bestMatch(for: song, in: candidates) else {
       throw SearchError.empty
     }
     return try await neteaseRaw(match)
@@ -321,17 +334,29 @@ enum CoverAPI {
       return await matchedURL(song, size: size)
     case .kw, .tx:
       return await matchedURL(song, size: size)
+    case .local:
+      return nil
     }
   }
 
   static func coverData(for song: Song, size: Int = 500) async -> Data? {
+    if let localPath = song.localPath,
+       let data = await MediaProbe.artworkData(path: localPath), !data.isEmpty {
+      return data
+    }
     if let picture = song.picture, let url = URL(string: picture) {
       let scaled = URL(string: picture + "?param=\(size)y\(size)") ?? url
       if let data = await fetch(scaled) { return data }
       if let data = await fetch(url) { return data }
     }
-    guard let url = await coverURL(for: song, size: size) else { return nil }
-    return await fetch(url)
+    if let url = await coverURL(for: song, size: size), let data = await fetch(url) {
+      return data
+    }
+    // Last resort borrowed from RuiC-MusicDock: iTunes search by artist + title.
+    if let url = await itunesURL(for: song, size: max(600, size)), let data = await fetch(url) {
+      return data
+    }
+    return nil
   }
 
   // MARK: - per platform
@@ -356,8 +381,36 @@ enum CoverAPI {
 
   private static func matchedURL(_ song: Song, size: Int) async -> URL? {
     let query = song.singer.isEmpty ? song.name : "\(song.name) \(song.singer)"
-    guard let match = try? await MusicSearch.search(query, on: .wy, limit: 1).first else { return nil }
+    guard let candidates = try? await MusicSearch.search(query, on: .wy, limit: 5) else { return nil }
+    let target = AutoSwitch.normalized(song.name)
+    let exact = candidates.first { candidate in
+      guard !target.isEmpty, AutoSwitch.normalized(candidate.name) == target else { return false }
+      if song.duration > 0, candidate.duration > 0,
+         abs(song.duration - candidate.duration) > 8 { return false }
+      return true
+    }
+    guard let match = exact ?? AutoSwitch.bestMatch(for: song, in: candidates) else { return nil }
     return await neteaseURL(id: match.key, size: size)
+  }
+
+  private static func itunesURL(for song: Song, size: Int) async -> URL? {
+    let query = "\(song.singer) \(song.name)".trimmingCharacters(in: .whitespaces)
+    guard !query.isEmpty else { return nil }
+    var components = URLComponents(string: "https://itunes.apple.com/search")!
+    components.queryItems = [
+      .init(name: "term", value: query),
+      .init(name: "media", value: "music"),
+      .init(name: "entity", value: "song"),
+      .init(name: "limit", value: "1"),
+    ]
+    guard let url = components.url, let payload = await fetchJSON(url),
+          let results = payload["results"] as? [[String: Any]],
+          let artwork = results.first?["artworkUrl100"] as? String,
+          artwork.hasPrefix("http") else { return nil }
+    let large = artwork
+      .replacingOccurrences(of: "100x100bb", with: "\(size)x\(size)bb")
+      .replacingOccurrences(of: "100x100", with: "\(size)x\(size)")
+    return URL(string: large)
   }
 
   // MARK: - transport
@@ -375,7 +428,7 @@ enum CoverAPI {
     request.timeoutInterval = 15
     guard let (data, response) = try? await URLSession.shared.data(for: request),
           let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-          data.count > 512 else { return nil }
+          data.count > 512, MediaProbe.imageKind(data) != nil else { return nil }
     return data
   }
 }

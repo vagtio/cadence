@@ -2,6 +2,11 @@ import AppKit
 import Foundation
 import OSLog
 
+private struct DownloadFailure: LocalizedError {
+  let message: String
+  init(_ message: String) { self.message = message }
+  var errorDescription: String? { message }
+}
 /// Downloads resolved 音源 URLs to disk with per-item progress.
 ///
 /// Uses `URLSession.download(for:delegate:)` — chunked, disk-backed, with progress
@@ -159,6 +164,7 @@ final class DownloadManager: ObservableObject {
   }
 
   private func run(identifier: UUID, song: Song, sourceURL: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool) async {
+    let qualityText = items.first(where: { $0.id == identifier })?.quality ?? ""
     update(identifier) { $0.state = .downloading }
     let folder = directory.appendingPathComponent(song.platform.displayName, isDirectory: true)
     do {
@@ -179,18 +185,36 @@ final class DownloadManager: ObservableObject {
 
       let (temporary, response) = try await URLSession.shared.download(for: request, delegate: delegate)
       try Task.checkCancellation()
+      defer {
+        if FileManager.default.fileExists(atPath: temporary.path) {
+          try? FileManager.default.removeItem(at: temporary)
+        }
+      }
 
       guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
         throw URLError(.badServerResponse)
       }
-      let ext = Self.fileExtension(for: sourceURL, contentType: http.value(forHTTPHeaderField: "Content-Type"))
+      let contentType = http.value(forHTTPHeaderField: "Content-Type")
+      let size = Int64((try? temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+      var prefix = Data()
+      if let handle = try? FileHandle(forReadingFrom: temporary) {
+        prefix = (try? handle.read(upToCount: 64)) ?? Data()
+        try? handle.close()
+      }
+      let actual = await MediaProbe.duration(of: temporary)
+      if let failure = MediaProbe.validationFailure(
+        songDuration: song.duration, actualDuration: actual, size: size,
+        prefix: prefix, contentType: contentType
+      ) {
+        throw DownloadFailure(failure)
+      }
+      let ext = MediaProbe.audioExtension(prefix: prefix)
+        ?? Self.fileExtension(for: sourceURL, contentType: contentType)
       let destination = Self.uniqueURL(folder.appendingPathComponent("\(song.fileBaseName).\(ext)"))
       if FileManager.default.fileExists(atPath: destination.path) {
-        try FileManager.default.removeItem(at: destination)
+        try? FileManager.default.removeItem(at: destination)
       }
       try FileManager.default.moveItem(at: temporary, to: destination)
-      let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int64) ?? 0
-
       var extras: String?
       if let tags {
         let hasLyrics = !(tags.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -218,6 +242,11 @@ final class DownloadManager: ObservableObject {
         $0.state = .done
         $0.fileURL = destination
         $0.extras = extras
+      }
+      if persistsDirectory {
+        _ = LibraryStore.shared.record(
+          song: song, path: destination.path, size: size, quality: qualityText
+        )
       }
       Self.log.info("downloaded \(destination.lastPathComponent, privacy: .public)")
     } catch is CancellationError {

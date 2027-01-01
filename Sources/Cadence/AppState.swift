@@ -5,6 +5,33 @@ import Foundation
 import LxSourceKit
 import MediaPlayer
 
+enum PlayMode: String, CaseIterable, Identifiable {
+  case loopAll, loopOne, shuffle
+
+  var id: String { rawValue }
+
+  var displayName: String {
+    switch self {
+    case .loopAll: return "列表循环"
+    case .loopOne: return "单曲循环"
+    case .shuffle: return "随机播放"
+    }
+  }
+
+  var symbol: String {
+    switch self {
+    case .loopAll: return "repeat"
+    case .loopOne: return "repeat.1"
+    case .shuffle: return "shuffle"
+    }
+  }
+
+  var next: PlayMode {
+    let all = Self.allCases
+    guard let index = all.firstIndex(of: self) else { return .loopAll }
+    return all[(index + 1) % all.count]
+  }
+}
 @MainActor
 final class AppState: ObservableObject {
 
@@ -44,7 +71,7 @@ final class AppState: ObservableObject {
     case otherSources
     case fallback(attempt: ResolveAttempt, result: Result<AttemptSuccess, Error>)
   }
-  enum Section: Hashable { case search, downloads, sources }
+  enum Section: Hashable { case search, downloads, sources, library, nowPlaying }
 
   @Published var section: Section? = .search
   @Published var keyword = "" {
@@ -105,7 +132,12 @@ final class AppState: ObservableObject {
   @Published var batchFailed = 0
   @Published private(set) var activeDownloadCount = 0
   @Published private(set) var downloadTaskCount = 0
+  @Published var checked: Set<String> = []
+  @Published var playMode: PlayMode = .loopAll {
+    didSet { UserDefaults.standard.set(playMode.rawValue, forKey: Key.playMode) }
+  }
 
+  let library = LibraryStore.shared
   let audio = AudioEngine()
   let lyricPanel = LyricPanelController()
   let downloads = DownloadManager()
@@ -121,6 +153,12 @@ final class AppState: ObservableObject {
   private var searchTask: Task<Void, Never>?
   private var debounceTask: Task<Void, Never>?
   private var idleRelease: Task<Void, Never>?
+  private struct PlayEntry {
+    let song: Song
+    let localPath: String?
+  }
+  private var playContext: [PlayEntry]?
+  private var currentLocalPath: String?
   private let storeDirectory: URL
 
   /// Cached metadata so startup does not have to execute every 音源 script.
@@ -144,6 +182,7 @@ final class AppState: ObservableObject {
     static let quality = "preferredQuality"
     static let section = "preferredSection"
     static let source = "activeSourceID"
+    static let playMode = "playMode"
   }
 
   init() {
@@ -181,6 +220,12 @@ final class AppState: ObservableObject {
       }
       .store(in: &bag)
 
+    audio.$completionCount
+      .dropFirst()
+      .receive(on: RunLoop.main)
+      .sink { [weak self] _ in self?.handleTrackEnded() }
+      .store(in: &bag)
+
     downloads.$items
       .map { items in items.filter { $0.state == .done }.count }
       .removeDuplicates()
@@ -211,10 +256,16 @@ final class AppState: ObservableObject {
       quality = stored
     }
     activeQuality = quality
+    if let stored = UserDefaults.standard.string(forKey: Key.playMode),
+       let restored = PlayMode(rawValue: stored) {
+      playMode = restored
+    }
     if let stored = UserDefaults.standard.string(forKey: Key.section) {
       switch stored {
       case "downloads": section = .downloads
       case "sources": section = .sources
+      case "library": section = .library
+      case "nowPlaying": section = .nowPlaying
       default: section = .search
       }
     }
@@ -248,6 +299,8 @@ final class AppState: ObservableObject {
         switch section {
         case .downloads: return "downloads"
         case .sources: return "sources"
+        case .library: return "library"
+        case .nowPlaying: return "nowPlaying"
         default: return "search"
         }
       }.removeDuplicates()
@@ -925,6 +978,7 @@ final class AppState: ObservableObject {
     let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !text.isEmpty else { return }
     persistentNotice = nil
+    checked.removeAll()
     let target = platform
     searchTask?.cancel()
     isSearching = true
@@ -948,12 +1002,33 @@ final class AppState: ObservableObject {
   // MARK: - playback
 
   func play(_ song: Song) {
-    playTask?.cancel()
-    playTask = Task { [weak self] in await self?.playAsync(song) }
+    playContext = nil
+    startPlay(song, localPath: song.platform == .local ? song.localPath : nil)
   }
 
-  private func playAsync(_ song: Song) async {
+  /// Play a library row from its on-disk file while keeping the original song
+  /// identity (platform badge, cover) for completed downloads.
+  func play(_ item: LibraryItem) {
+    playContext = library.items.map { PlayEntry(song: $0.song, localPath: $0.path) }
+    startPlay(item.song, localPath: item.path)
+  }
+
+  private func startPlay(_ song: Song, localPath: String?) {
+    playTask?.cancel()
+    playTask = Task { [weak self] in await self?.playAsync(song, localPath: localPath) }
+  }
+
+  func cyclePlayMode() {
+    playMode = playMode.next
+    message = "播放模式：\(playMode.displayName)"
+  }
+
+  private func playAsync(_ song: Song, localPath: String?) async {
     guard !Task.isCancelled else { return }
+    if let localPath {
+      await playLocalAsync(song, localPath: localPath)
+      return
+    }
     guard let source = activeSource else {
       message = "请先导入音源脚本"
       return
@@ -969,6 +1044,7 @@ final class AppState: ObservableObject {
     guard !Task.isCancelled else { return }
     audio.stop()
     persistentNotice = nil
+    currentLocalPath = nil
     currentSong = song
     lyrics = []
     lyricIndex = nil
@@ -987,13 +1063,7 @@ final class AppState: ObservableObject {
       audio.play(url: resolved.url, title: playing.name)
       updateNowPlaying(playing)
       scheduleIdleRelease()
-      Task { [weak self] in
-        guard let self else { return }
-        if let lines = try? await LyricsAPI.fetch(for: playing), !lines.isEmpty,
-           self.currentSong?.id == playing.id {
-          self.lyrics = lines
-        }
-      }
+      loadLyrics(for: playing, localPath: nil)
     } catch is CancellationError {
       return
     } catch {
@@ -1002,16 +1072,105 @@ final class AppState: ObservableObject {
     }
   }
 
+  private func playLocalAsync(_ song: Song, localPath: String) async {
+    let url = URL(fileURLWithPath: localPath)
+    guard FileManager.default.fileExists(atPath: localPath) else {
+      message = "本地文件已丢失：\(url.lastPathComponent)"
+      return
+    }
+    audio.stop()
+    persistentNotice = nil
+    currentSong = song
+    currentLocalPath = localPath
+    lyrics = []
+    lyricIndex = nil
+    selection = song.id
+    activeQuality = song.platform == .local ? "本地" : "\(song.platform.displayName) · 本地"
+    message = "正在播放：\(song.name)"
+    audio.playFile(url, title: song.name)
+    updateNowPlaying(song)
+    scheduleIdleRelease()
+    loadLyrics(for: song, localPath: localPath)
+  }
+
+  /// Local files prefer sidecar `.lrc` / embedded tags; everything else (and
+  /// files without lyrics) falls back to the cross-source lyrics API.
+  private func loadLyrics(for song: Song, localPath: String?) {
+    Task { [weak self] in
+      var lines: [LyricLine] = []
+      if let localPath {
+        let raw = await MediaProbe.lyricsText(path: localPath)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          let parsed = LRC.parse(trimmed)
+          lines = parsed.isEmpty ? [LyricLine(time: 0, text: trimmed)] : parsed
+        }
+      }
+      if lines.isEmpty, let fetched = try? await LyricsAPI.fetch(for: song), !fetched.isEmpty {
+        lines = fetched
+      }
+      guard let self, self.currentSong?.id == song.id, !lines.isEmpty else { return }
+      self.lyrics = lines
+    }
+  }
+
   func playSelected() {
     guard let id = selection, let song = songs.first(where: { $0.id == id }) else { return }
     play(song)
   }
 
+  private var currentEntries: [PlayEntry] {
+    if let playContext { return playContext }
+    return songs.map {
+      PlayEntry(song: $0, localPath: $0.platform == .local ? $0.localPath : nil)
+    }
+  }
+
+  private func currentIndex(in entries: [PlayEntry]) -> Int? {
+    guard let current = currentSong else { return nil }
+    if let localPath = currentLocalPath,
+       let index = entries.firstIndex(where: { $0.localPath == localPath && $0.song.id == current.id }) {
+      return index
+    }
+    return entries.firstIndex(where: { $0.song.id == current.id })
+  }
+
   func step(_ offset: Int) {
-    guard !songs.isEmpty else { return }
-    let current = currentSong.flatMap { song in songs.firstIndex(of: song) } ?? -1
-    let next = (current + offset + songs.count) % songs.count
-    play(songs[next])
+    let entries = currentEntries
+    guard !entries.isEmpty else { return }
+    if offset > 0, playMode == .shuffle, entries.count > 1 {
+      let current = currentIndex(in: entries)
+      var pick = Int.random(in: 0..<entries.count)
+      if pick == current { pick = (pick + 1) % entries.count }
+      let entry = entries[pick]
+      startPlay(entry.song, localPath: entry.localPath)
+      return
+    }
+    let current = currentIndex(in: entries) ?? -1
+    let next = (current + offset + entries.count) % entries.count
+    let entry = entries[next]
+    startPlay(entry.song, localPath: entry.localPath)
+  }
+
+  /// Called once when the audio drains to the end; honours the play mode.
+  private func handleTrackEnded() {
+    guard currentSong != nil else { return }
+    switch playMode {
+    case .loopOne:
+      if let current = currentSong {
+        startPlay(current, localPath: currentLocalPath)
+      }
+    case .shuffle:
+      let entries = currentEntries
+      guard !entries.isEmpty else { return }
+      let current = currentIndex(in: entries)
+      var pick = Int.random(in: 0..<entries.count)
+      if entries.count > 1, pick == current { pick = (pick + 1) % entries.count }
+      let entry = entries[pick]
+      startPlay(entry.song, localPath: entry.localPath)
+    case .loopAll:
+      step(1)
+    }
   }
 
   private struct PreparedDownload {
@@ -1024,6 +1183,10 @@ final class AppState: ObservableObject {
   // MARK: - download
 
   func download(_ song: Song, quality requested: String? = nil) {
+    guard song.platform != .local else {
+      message = "本地文件无需下载"
+      return
+    }
     message = "准备下载：\(song.name)…"
     Task {
       do {
@@ -1207,6 +1370,30 @@ final class AppState: ObservableObject {
     download(song, quality: requested)
   }
 
+
+  // MARK: - search multi-select
+
+  func toggleChecked(_ song: Song) {
+    if checked.contains(song.id) {
+      checked.remove(song.id)
+    } else {
+      checked.insert(song.id)
+    }
+  }
+
+  func clearChecked() {
+    checked.removeAll()
+  }
+
+  func downloadChecked(quality requested: String? = nil) {
+    let picked = songs.filter { checked.contains($0.id) }
+    guard !picked.isEmpty else { return }
+    checked.removeAll()
+    message = "已加入下载准备：\(picked.count) 首"
+    for song in picked {
+      download(song, quality: requested)
+    }
+  }
   private static func imageMime(_ data: Data?) -> String {
     guard let data, data.count >= 4 else { return "image/jpeg" }
     let bytes = [UInt8](data.prefix(4))

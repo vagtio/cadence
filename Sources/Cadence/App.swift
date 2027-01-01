@@ -25,6 +25,7 @@ struct CadenceApp: App {
         .environmentObject(state)
         .environmentObject(state.audio)
         .environmentObject(state.downloads)
+        .environmentObject(state.library)
         .frame(minWidth: 980, minHeight: 620)
     }
     .defaultSize(width: 1160, height: 760)
@@ -46,6 +47,10 @@ struct CadenceApp: App {
           .keyboardShortcut("2", modifiers: [.command])
         Button("音源") { state.section = .sources }
           .keyboardShortcut("3", modifiers: [.command])
+        Button("曲库") { state.section = .library }
+          .keyboardShortcut("4", modifiers: [.command])
+        Button("正在播放") { state.section = .nowPlaying }
+          .keyboardShortcut("5", modifiers: [.command])
       }
       CommandMenu("播放") {
         Button("播放 / 暂停") { state.audio.toggle() }
@@ -67,6 +72,7 @@ struct CadenceApp: App {
         .environmentObject(state)
         .environmentObject(state.audio)
         .environmentObject(state.downloads)
+        .environmentObject(state.library)
     } label: {
       Image(systemName: state.audio.isPlaying ? "waveform" : "music.note.list")
         .accessibilityLabel(Brand.name)
@@ -77,6 +83,7 @@ struct CadenceApp: App {
         .environmentObject(state)
         .environmentObject(state.audio)
         .environmentObject(state.downloads)
+        .environmentObject(state.library)
     }
   }
 }
@@ -188,9 +195,10 @@ struct MenuBarPanel: View {
       .keyboardShortcut(.space, modifiers: [])
       .disabled(state.currentSong == nil)
     Button("上一首") { state.step(-1) }
-      .disabled(state.songs.isEmpty)
+      .disabled(state.currentSong == nil)
     Button("下一首") { state.step(1) }
-      .disabled(state.songs.isEmpty)
+      .disabled(state.currentSong == nil)
+    Button("播放模式：\(state.playMode.displayName)") { state.cyclePlayMode() }
 
     Divider()
 

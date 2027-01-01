@@ -108,7 +108,7 @@ enum AutoSwitch {
     return 1
   }
 
-  private static func normalized(_ text: String) -> String {
+  static func normalized(_ text: String) -> String {
     let folded = text.folding(
       options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
       locale: nil

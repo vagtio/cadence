@@ -5,7 +5,7 @@ enum Brand {
   /// Display name. Change here plus `build-app.sh`'s Info.plist.
   static let name = "Cadence"
   static let chineseName = "韵律"
-  static let version = "2.1"
+  static let version = "2.2"
   static let tagline = "把喜欢的音乐放在一起"
 }
 
@@ -18,7 +18,8 @@ extension Platform {
     case .wy: return "焰"
     case .kw: return "珀"
     case .tx: return "萤"
-    }
+    case .local: return "本"
+  }
   }
 
   /// Longer form for menus and tooltips.
@@ -28,6 +29,7 @@ extension Platform {
     case .wy: return "焰 · 热榜"
     case .kw: return "珀 · 琥珀"
     case .tx: return "萤 · 微光"
-    }
+    case .local: return "本 · 本地文件"
+  }
   }
 }
