@@ -22,12 +22,12 @@ final class AudioEngine: NSObject, ObservableObject {
   @Published private(set) var progress: Double = 0
   @Published var volume: Float = (UserDefaults.standard.object(forKey: "playerVolume") as? Float) ?? 0.85 {
     didSet {
-      playerNode.volume = volume
+      _graph?.playerNode.volume = volume
       UserDefaults.standard.set(volume, forKey: "playerVolume")
     }
   }
   @Published var rate: Float = 1.0 {
-    didSet { timePitch.rate = max(0.5, min(2.0, rate)) }
+    didSet { _graph?.timePitch.rate = max(0.5, min(2.0, rate)) }
   }
   @Published var preset: EQPreset = EQPreset(
     rawValue: UserDefaults.standard.string(forKey: "eqPreset") ?? ""
@@ -45,11 +45,22 @@ final class AudioEngine: NSObject, ObservableObject {
 
   // MARK: - graph
 
-  private let engine = AVAudioEngine()
-  private let playerNode = AVAudioPlayerNode()
-  private let eq = AVAudioUnitEQ(numberOfBands: 10)
-  private let timePitch = AVAudioUnitTimePitch()
+  /// The AVAudioEngine graph is built on first playback so launch/idle stays
+  /// light; ~15 ms and ~5 MB are saved until the user presses play.
+  private final class Graph {
+    let engine = AVAudioEngine()
+    let playerNode = AVAudioPlayerNode()
+    let eq = AVAudioUnitEQ(numberOfBands: 10)
+    let timePitch = AVAudioUnitTimePitch()
+  }
+
+  private var _graph: Graph?
   private var graphFormat: AVAudioFormat?
+
+  private var engine: AVAudioEngine { ensureGraph().engine }
+  private var playerNode: AVAudioPlayerNode { ensureGraph().playerNode }
+  private var eq: AVAudioUnitEQ { ensureGraph().eq }
+  private var timePitch: AVAudioUnitTimePitch { ensureGraph().timePitch }
 
   // MARK: - streaming state
 
@@ -77,13 +88,6 @@ final class AudioEngine: NSObject, ObservableObject {
   override init() {
     Migration.runIfNeeded()
     super.init()
-    engine.attach(playerNode)
-    engine.attach(eq)
-    engine.attach(timePitch)
-    configureBands()
-    applyPreset()
-    playerNode.volume = volume
-    // The graph is (re)connected for the first file's format in prepareGraph.
   }
 
   // MARK: - public API
@@ -109,11 +113,15 @@ final class AudioEngine: NSObject, ObservableObject {
       guard let self else { return }
       // Wait for enough bytes to decode a chunk, but never longer than a timeout.
       let deadline = Date().addingTimeInterval(20)
+      var lastPercent = -1
       while !Task.isCancelled {
         let written = downloader.bytesWritten
         let total = downloader.expectedBytes
-        await MainActor.run {
-          if total > 0 { self.progress = min(0.99, Double(written) / Double(total)) }
+        let percent = total > 0 ? Int(Double(written) / Double(total) * 100) : -1
+        if percent != lastPercent {
+          lastPercent = percent
+          let value = min(0.99, max(0, Double(written) / Double(max(total, 1))))
+          await MainActor.run { self.progress = value }
         }
         if written >= self.startThresholdBytes || downloader.isComplete || Date() > deadline { break }
         try? await Task.sleep(nanoseconds: 50_000_000)
@@ -183,11 +191,14 @@ final class AudioEngine: NSObject, ObservableObject {
   /// Called when playback has been idle for a while: keeps the graph ready but
   /// releases the render thread and its buffers.
   func suspendIfIdle() {
-    guard !isPlaying, playerNode.isPlaying == false else { return }
-    if engine.isRunning {
-      engine.pause()
-      engine.stop()
+    guard let graph = _graph, !isPlaying, graph.playerNode.isPlaying == false else { return }
+    if graph.engine.isRunning {
+      graph.engine.pause()
+      graph.engine.stop()
     }
+    guard fileURL == nil else { return }
+    _graph = nil
+    graphFormat = nil
   }
 
   // MARK: - setup
@@ -199,7 +210,7 @@ final class AudioEngine: NSObject, ObservableObject {
     loadTask = nil
     download?.cancel()
     download = nil
-    playerNode.stop()
+    _graph?.playerNode.stop()
     stopTicking()
     isPlaying = false
     isLoading = false
@@ -245,7 +256,21 @@ final class AudioEngine: NSObject, ObservableObject {
     (1_000, 100), (2_000, 120), (4_000, 140), (8_000, 160), (16_000, 180),
   ]
 
-  private func configureBands() {
+  private func ensureGraph() -> Graph {
+    if let graph = _graph { return graph }
+    let graph = Graph()
+    graph.engine.attach(graph.playerNode)
+    graph.engine.attach(graph.eq)
+    graph.engine.attach(graph.timePitch)
+    configureBands(on: graph.eq)
+    applyPreset(on: graph.eq)
+    graph.playerNode.volume = volume
+    graph.timePitch.rate = max(0.5, min(2.0, rate))
+    _graph = graph
+    return graph
+  }
+
+  private func configureBands(on eq: AVAudioUnitEQ) {
     for (index, band) in Self.bands.enumerated() where index < eq.bands.count {
       let filter = eq.bands[index]
       filter.filterType = .parametric
@@ -258,6 +283,11 @@ final class AudioEngine: NSObject, ObservableObject {
   }
 
   private func applyPreset() {
+    guard let graph = _graph else { return }
+    applyPreset(on: graph.eq)
+  }
+
+  private func applyPreset(on eq: AVAudioUnitEQ) {
     let gains: [Float]
     switch preset {
     case .flat: gains = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

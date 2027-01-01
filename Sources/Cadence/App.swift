@@ -8,6 +8,7 @@ struct CadenceApp: App {
 
   init() {
     AppDelegate.launchedAt = Date()
+#if DEBUG
     SelfTest.runIfRequested()
     if let snapshot = SelfTest.snapshotPath {
       // Give NSApplication a beat to finish launching before rendering offscreen.
@@ -15,6 +16,7 @@ struct CadenceApp: App {
         Task { @MainActor in await SelfTest.renderSnapshot(to: snapshot) }
       }
     }
+#endif
   }
 
   var body: some Scene {
@@ -22,6 +24,7 @@ struct CadenceApp: App {
       ContentView()
         .environmentObject(state)
         .environmentObject(state.audio)
+        .environmentObject(state.downloads)
         .frame(minWidth: 980, minHeight: 620)
     }
     .defaultSize(width: 1160, height: 760)
@@ -63,16 +66,17 @@ struct CadenceApp: App {
       MenuBarPanel()
         .environmentObject(state)
         .environmentObject(state.audio)
+        .environmentObject(state.downloads)
     } label: {
       Image(systemName: state.audio.isPlaying ? "waveform" : "music.note.list")
         .accessibilityLabel(Brand.name)
     }
     .menuBarExtraStyle(.menu)
-
     Settings {
       SettingsView()
         .environmentObject(state)
         .environmentObject(state.audio)
+        .environmentObject(state.downloads)
     }
   }
 }

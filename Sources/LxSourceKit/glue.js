@@ -472,30 +472,33 @@
 
   globalThis.lx = lx;
 
-  globalThis.__lx_invokeRequest = (source, action, infoJSON) => {
-    if (!handlers.request) return N.onResult(false, 'Request event is not defined');
+  // Each invocation carries its own request id so concurrent resolves and
+  // timed-out attempts cannot satisfy each other's result.
+  globalThis.__lx_invokeRequest = (requestId, source, action, infoJSON) => {
+    const respond = (ok, payload) => N.onResult(requestId, ok, payload);
+    if (!handlers.request) return respond(false, 'Request event is not defined');
     let info;
-    try { info = parseJSON(infoJSON, 'bad info'); } catch { return N.onResult(false, 'bad info'); }
+    try { info = parseJSON(infoJSON, 'bad info'); } catch { return respond(false, 'bad info'); }
     let promise;
     try {
       promise = handlers.request.call(lx, { source, action, info });
     } catch (error) {
-      return N.onResult(false, String((error && error.message) || error));
+      return respond(false, String((error && error.message) || error));
     }
     Promise.resolve(promise).then(result => {
       if (action === 'musicUrl') {
         if (typeof result !== 'string' || result.length > 2048 || !/^https?:/.test(result)) {
-          return N.onResult(false, 'invalid music url');
+          return respond(false, 'invalid music url');
         }
-        return N.onResult(true, JSON.stringify({ source, action, url: result }));
+        return respond(true, JSON.stringify({ source, action, url: result }));
       }
       if (action === 'pic') {
         if (typeof result !== 'string' || result.length > 2048 || !/^https?:/.test(result)) {
-          return N.onResult(false, 'invalid pic url');
+          return respond(false, 'invalid pic url');
         }
-        return N.onResult(true, JSON.stringify({ source, action, url: result }));
+        return respond(true, JSON.stringify({ source, action, url: result }));
       }
-      return N.onResult(true, JSON.stringify({ source, action, data: result }));
-    }).catch(error => N.onResult(false, String((error && error.message) || error)));
+      return respond(true, JSON.stringify({ source, action, data: result }));
+    }).catch(error => respond(false, String((error && error.message) || error)));
   };
 })();

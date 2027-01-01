@@ -42,8 +42,16 @@ final class DownloadManager: ObservableObject {
   private static let directoryKey = "downloadDirectory"
   private static let log = Logger(subsystem: "dev.cadence.player", category: "download")
   private var tasks: [UUID: Task<Void, Never>] = [:]
-  private var queued: [(id: UUID, song: Song, url: URL, tags: MetadataWriter.Tags?)] = []
-  private let maxConcurrent = 3
+  private var queued: [(id: UUID, song: Song, url: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool)] = []
+  /// User-selectable worker count for simultaneous downloads (1...6).
+  @Published var maxConcurrent: Int = 3 {
+    didSet {
+      if persistsDirectory {
+        UserDefaults.standard.set(maxConcurrent, forKey: "downloadConcurrency")
+      }
+      drainQueue()
+    }
+  }
 
   init(persistsDirectory: Bool = true) {
     Migration.runIfNeeded()
@@ -58,6 +66,10 @@ final class DownloadManager: ObservableObject {
       directory = fallback
     }
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    if persistsDirectory {
+      let stored = UserDefaults.standard.integer(forKey: "downloadConcurrency")
+      if stored > 0 { maxConcurrent = min(6, max(1, stored)) }
+    }
   }
 
   var activeCount: Int {
@@ -66,31 +78,53 @@ final class DownloadManager: ObservableObject {
 
   // MARK: - public API
 
-  func begin(song: Song, sourceURL: URL, quality: String, tags: MetadataWriter.Tags?) {
+  func begin(song: Song, sourceURL: URL, quality: String, tags: MetadataWriter.Tags?, sidecars: Bool = false, embed: Bool = true) {
     // Clicking download twice should not queue the same file twice.
-    if items.contains(where: { $0.song.id == song.id && $0.quality == quality && $0.state != .failed("") }) {
+    if items.contains(where: { item in
+      guard item.song.id == song.id, item.quality == quality else { return false }
+      switch item.state {
+      case .queued, .downloading, .done: return true
+      case .failed: return false
+      }
+    }) {
       return
     }
     let item = Item(song: song, quality: quality)
     items.insert(item, at: 0)
     let identifier = item.id
     if tasks.count >= maxConcurrent {
-      queued.append((identifier, song, sourceURL, tags))
+      queued.append((identifier, song, sourceURL, tags, sidecars, embed))
     } else {
-      start(identifier: identifier, song: song, url: sourceURL, tags: tags)
+      start(identifier: identifier, song: song, url: sourceURL, tags: tags, sidecars: sidecars, embed: embed)
+    }
+  }
+
+  func containsActiveOrDone(songID: String) -> Bool {
+    items.contains { item in
+      guard item.song.id == songID else { return false }
+      switch item.state {
+      case .queued, .downloading, .done: return true
+      case .failed: return false
+      }
     }
   }
 
   func cancel(_ item: Item) {
+    if let index = queued.firstIndex(where: { $0.id == item.id }) {
+      queued.remove(at: index)
+    }
     tasks[item.id]?.cancel()
     tasks[item.id] = nil
     update(item.id) { $0.state = .failed("已取消") }
+    drainQueue()
   }
 
   func remove(_ item: Item) {
+    queued.removeAll { $0.id == item.id }
     tasks[item.id]?.cancel()
     tasks[item.id] = nil
     items.removeAll { $0.id == item.id }
+    drainQueue()
   }
 
   func clearFinished() {
@@ -109,9 +143,9 @@ final class DownloadManager: ObservableObject {
 
   // MARK: - work
 
-  private func start(identifier: UUID, song: Song, url: URL, tags: MetadataWriter.Tags?) {
+  private func start(identifier: UUID, song: Song, url: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool) {
     tasks[identifier] = Task { [weak self] in
-      await self?.run(identifier: identifier, song: song, sourceURL: url, tags: tags)
+      await self?.run(identifier: identifier, song: song, sourceURL: url, tags: tags, sidecars: sidecars, embed: embed)
       await MainActor.run { self?.drainQueue() }
     }
   }
@@ -120,11 +154,11 @@ final class DownloadManager: ObservableObject {
     while tasks.count < maxConcurrent, !queued.isEmpty {
       let next = queued.removeFirst()
       update(next.id) { $0.state = .downloading }
-      start(identifier: next.id, song: next.song, url: next.url, tags: next.tags)
+      start(identifier: next.id, song: next.song, url: next.url, tags: next.tags, sidecars: next.sidecars, embed: next.embed)
     }
   }
 
-  private func run(identifier: UUID, song: Song, sourceURL: URL, tags: MetadataWriter.Tags?) async {
+  private func run(identifier: UUID, song: Song, sourceURL: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool) async {
     update(identifier) { $0.state = .downloading }
     let folder = directory.appendingPathComponent(song.platform.displayName, isDirectory: true)
     do {
@@ -132,13 +166,13 @@ final class DownloadManager: ObservableObject {
 
       var request = URLRequest(url: sourceURL)
       request.timeoutInterval = 60
+      let throttle = ProgressThrottle()
       let delegate = ProgressDelegate { [weak self] written, expected in
-        guard let self, expected > 0 else { return }
-        let ratio = min(0.99, Double(written) / Double(expected))
+        guard let self, let update = throttle.accept(written: written, expected: expected) else { return }
         Task { @MainActor in
           self.update(identifier) {
-            $0.progress = ratio
-            $0.bytes = written
+            $0.progress = update.progress
+            $0.bytes = update.bytes
           }
         }
       }
@@ -159,10 +193,22 @@ final class DownloadManager: ObservableObject {
 
       var extras: String?
       if let tags {
-        if MetadataWriter.embed(tags, into: destination) {
-          extras = "已内嵌封面与歌词"
-        } else if MetadataWriter.writeSidecars(tags, beside: destination) {
-          extras = "封面与歌词已存为同名文件"
+        let hasLyrics = !(tags.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasCover = !(tags.cover?.isEmpty ?? true)
+        var kinds: [String] = []
+        if hasCover { kinds.append("封面") }
+        if hasLyrics { kinds.append("歌词") }
+        let label = kinds.isEmpty ? "标签" : kinds.joined(separator: "与")
+
+        let embedded = embed ? await MetadataWriter.embed(tags, into: destination) : false
+        var sidecarsWrote = false
+        if sidecars || !embedded {
+          sidecarsWrote = MetadataWriter.writeSidecars(tags, beside: destination)
+        }
+        if embedded {
+          extras = sidecarsWrote ? "已内嵌\(label) · 另存同名文件" : "已内嵌\(label)"
+        } else if sidecarsWrote {
+          extras = "\(label)已存为同名文件"
         }
       }
 
@@ -188,6 +234,20 @@ final class DownloadManager: ObservableObject {
   }
 
   // MARK: - helpers
+
+  /// URLSession delegate callbacks are serial; only push a UI update when the
+  /// displayed percentage actually changes (max ~100 updates per file).
+  private final class ProgressThrottle {
+    private var lastPercent = -1
+
+    func accept(written: Int64, expected: Int64) -> (progress: Double, bytes: Int64)? {
+      guard expected > 0 else { return nil }
+      let percent = Int(Double(written) / Double(expected) * 100)
+      guard percent != lastPercent else { return nil }
+      lastPercent = percent
+      return (min(0.99, Double(written) / Double(expected)), written)
+    }
+  }
 
   private final class ProgressDelegate: NSObject, URLSessionDownloadDelegate {
     private let onProgress: (Int64, Int64) -> Void

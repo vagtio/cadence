@@ -29,14 +29,14 @@
 | 渲染 | Chromium | SwiftUI |
 | 音源脚本 | 定义 `lx` 协议 | 兼容同一份 `.js` |
 | 内存 | 每音源一个渲染进程 | 每音源一个 `JSContext` |
-| 打包 | Electron | 1.5 MB `.app`（arm64） |
+| 打包 | Electron | 1.7 MB `.app`（arm64） |
 
 ## 特性
 
 - **渐进流播放**：点下播放 0.5–0.6 秒出声，不等整首下完；缓冲不足自动暂停、够了继续
 - **原生音频链**：`AVAudioPlayerNode → 10 段 EQ → 变速变调 → mixer`，保留 EQ 与 0.5–2.0x 变速
-- **四平台**：搜索、取链、歌词；酷我没有歌词接口时自动用其它源补齐
-- **下载**：可选音质、并发上限 3、失败重试；MP3 把**封面和歌词写进文件本身**（ID3v2.3），FLAC/M4A 落同名 `.lrc`/`.jpg`
+- **四平台 + 自动换源**：搜索、取链、歌词；取链失败时自动在其它平台（QQ ↔ 网易云优先）匹配同曲并切换播放/下载，连续切歌会取消旧请求
+- **下载 + 批量导入**：支持粘贴网易云 / QQ / 酷狗 / 酷我歌单链接（或分享文本、txt / m3u / csv 列表）批量下载，同时下载 1–6 首可调；MP3 / FLAC / M4A 把**封面和歌词内嵌进单个文件**（ID3v2.3 / Vorbis comment + PICTURE / iTunes 标签），设置里可额外保存同名 `.lrc`/封面图片
 - **桌面歌词**：无边框 `NSPanel`，非激活、全空间常驻、位置记忆、当前行高亮
 - **菜单栏常驻**：关窗口不退出，菜单里能播放/切歌/唤回窗口
 - **macOS 细节**：媒体键、控制中心进度可拖、`⌘1/2/3` 切栏、窗口与偏好记忆
@@ -45,7 +45,7 @@
 
 ### 下载安装包（Apple Silicon）
 
-1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-1.0.0-arm64.dmg`
+1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-2.1-arm64.dmg`
 2. 打开 DMG，把 Cadence 拖到旁边的 Applications
 3. **首次打开若被系统拦截**：右键点 App → 打开（ad-hoc 签名，未公证）
 
@@ -67,7 +67,7 @@ open .build/Cadence.app
 ```
 
 只需要 Swift 6 工具链（Command Line Tools 即可，无需完整 Xcode）。
-App 图标由 `swift Tools/make-icon.swift` 生成，仓库里已带 `Resources/AppIcon.icns`。
+App 图标由 `swift Tools/make-icon.swift` 生成，再运行 `python3 Tools/optimize-icon.py` 无损压缩 PNG；仓库里已带优化后的 `Resources/AppIcon.icns`。
 
 ## 首次使用：导入音源
 
@@ -120,8 +120,10 @@ Cadence **不分发音源脚本**。第一次打开是空态，需要一份 LX �
 | `Sources/LxSourceKit/` | 音源运行时：`LXEngine`（JSC + `lx` 桥 + crypto/buffer/zlib + 定时器） |
 | `Sources/Cadence/AudioEngine.swift` | 渐进流、分段解码、EQ、变速 |
 | `Sources/Cadence/Platforms.swift` | 四平台搜索 / 歌词 / 封面 |
-| `Sources/Cadence/DownloadManager.swift` | 队列、并发、进度 |
-| `Sources/Cadence/MetadataWriter.swift` | ID3v2.3 封面与歌词写入 |
+| `Sources/Cadence/AutoSwitch.swift` | 跨平台换源：并发搜索 + 曲目打分匹配 |
+| `Sources/Cadence/PlaylistImporter.swift` | 歌单链接 / 文本列表解析（网易云 / QQ / 酷狗 / 酷我） |
+| `Sources/Cadence/DownloadManager.swift` | 队列、并发（1–6）、进度 |
+| `Sources/Cadence/MetadataWriter.swift` | 封面与歌词内嵌：MP3 ID3v2.3 / FLAC Vorbis+PICTURE / M4A iTunes 标签 |
 | `Sources/Cadence/Views.swift` | SwiftUI 界面 |
 | `Sources/Cadence/SelfTest.swift` | 无界面自检与截图 |
 | `Sources/lxspike/` | 命令行验证器（Phase 0 的产物） |
@@ -148,18 +150,18 @@ download 周杰伦 - 晴天.flac  52.8 MB
 ```
 
 内存（arm64 macOS 27，`--idle-probe`）：
-
 | 场景 | RSS |
 |---|---|
-| 空转，未加载音源 | ~143 MB（SwiftUI/AppKit/AVFoundation 基线） |
-| 加载 1 个 640 KB 音源 | ~150 MB，脚本定时器会让它缓慢增长 |
-| 闲置后释放引擎 | 停止增长（不回落，macOS 不还页） |
+| 启动后空转（引擎按需加载） | ~124 MB（SwiftUI/AppKit/AVFoundation 基线） |
+| 加载 1 个 640 KB 音源 | +~20 MB，脚本定时器会让它缓慢增长 |
+| 闲置后释放引擎 | 停止增长，下次取链重新加载 |
 | 播放中（无窗口自检） | 78–82 MB |
-
 ## 自检与开发
+自检与截图代码只在 debug 构建编译（release 不携带，缩小可执行文件）：
 
 ```sh
-QMUSIC_SOURCE=<script.js> .build/Cadence.app/Contents/MacOS/Cadence --selftest
+swift build
+QMUSIC_SOURCE=<script.js> .build/debug/Cadence --selftest
 ```
 
 跑通「加载音源 → 搜索 → 取链 → 歌词 → 下载 → 解码 → 播放 → seek → 暂停」，任何一步失败非零退出。
@@ -174,7 +176,14 @@ QMUSIC_SOURCE=<script.js> .build/Cadence.app/Contents/MacOS/Cadence --selftest
 | `--window-test` | 验证「关窗不退出 + 菜单栏唤回」 |
 | `--import-test <url>` | 验证链接导入与主线程阻塞时长 |
 | `--cover-test` | 验证四个来源的封面取法 |
-
+| `--switch-test` | 验证 QQ 取链失败自动换源到网易云并更新界面 |
+| `--race-test` | 验证连续切歌不会报「上一个请求还没结束」 |
+| `--tab-test` | 验证切换鲸/焰/珀/萤自动刷新当前关键词的搜索结果 |
+| `--fallback-test` | 验证备用音源自动换源速度与换源后继续切歌 |
+| `--embed-test` | 验证 FLAC / M4A 单文件内嵌封面与歌词 |
+| `--download-test` | 端到端验证下载后 FLAC 单文件内嵌且无散落文件 |
+| `--playlist-test` | 验证四平台歌单解析与批量下载准备流程 |
+| `--audio-test` | 验证懒加载音频图后本地播放正常推进 |
 ## 常见问题
 
 **打不开，提示无法验证开发者？**

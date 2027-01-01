@@ -106,7 +106,7 @@ struct ContentView: View {
     List {
       Section("发现") {
         sidebarRow(.search, title: "搜索", symbol: "magnifyingglass")
-        sidebarRow(.downloads, title: "下载", symbol: "arrow.down.circle", badge: state.downloads.activeCount)
+        sidebarRow(.downloads, title: "下载", symbol: "arrow.down.circle", badge: state.activeDownloadCount)
       }
       Section("来源") {
         sidebarRow(.sources, title: "音源", symbol: "puzzlepiece.extension")
@@ -196,7 +196,7 @@ struct ContentView: View {
   private var subtitle: String {
     switch state.section {
     case .downloads:
-      return "\(state.downloads.items.count) 个任务"
+      return "\(state.downloadTaskCount) 个任务"
     case .sources:
       return "\(state.loadedSources.count) 个音源"
     default:
@@ -400,7 +400,7 @@ struct SearchPane: View {
         .lineLimit(1)
       Spacer(minLength: 8)
       if let song = state.currentSong {
-        Text("\(song.platform.displayName) · \(state.quality)")
+        Text("\(song.platform.displayName) · \(state.activeQuality)")
           .font(.system(size: 11))
           .foregroundStyle(.tertiary)
           .lineLimit(1)
@@ -542,37 +542,49 @@ struct SongRow: View {
 
 struct DownloadsPane: View {
   @EnvironmentObject var state: AppState
+  @EnvironmentObject var downloads: DownloadManager
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 8) {
-        Text(state.downloads.directory.path)
+        Text(downloads.directory.path)
           .font(.system(size: 11).monospacedDigit())
           .foregroundStyle(.secondary)
           .lineLimit(1)
           .truncationMode(.middle)
         Spacer(minLength: 8)
-        Button("打开文件夹") { state.downloads.openDirectory() }
+        Button(state.showingPlaylistImport ? "收起导入" : "导入歌单…") {
+          state.showingPlaylistImport.toggle()
+        }
+        .controlSize(.small)
+        Button("打开文件夹") { downloads.openDirectory() }
           .controlSize(.small)
-        Button("清空已完成") { state.downloads.clearFinished() }
+        Button("清空已完成") { downloads.clearFinished() }
           .controlSize(.small)
-          .disabled(!state.downloads.items.contains { $0.state == .done })
+          .disabled(!downloads.items.contains { $0.state == .done })
       }
       .padding(.horizontal, 16)
       .padding(.vertical, 9)
+
+      if state.showingPlaylistImport {
+        playlistImportPanel
+      }
+      if state.isBatchPreparing {
+        batchProgressBar
+      }
       Divider()
 
-      if state.downloads.items.isEmpty {
+      if downloads.items.isEmpty {
         EmptyState(
           symbol: "arrow.down.circle",
           tint: .accentColor,
           title: "还没有下载任务",
-          message: "在搜索结果里点行尾的 ↓ 选择音质，或按 ⌘D 用当前音质下载。MP3 会把封面和歌词写进文件本身。",
-          action: nil
+          message: "在搜索结果里点行尾的 ↓ 选择音质，或按 ⌘D 用当前音质下载。也可以点「导入歌单…」粘贴网易云 / QQ / 酷狗 / 酷我歌单链接批量下载。",
+          action: ("导入歌单…", { state.showingPlaylistImport = true })
         )
       } else {
         List {
-          ForEach(state.downloads.items) { item in
+          ForEach(downloads.items) { item in
             DownloadRow(item: item)
           }
         }
@@ -580,10 +592,85 @@ struct DownloadsPane: View {
       }
     }
   }
+
+  private var playlistImportPanel: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 6) {
+        Image(systemName: "music.note.list")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+        Text("导入歌单")
+          .font(.system(size: 12, weight: .medium))
+        Spacer(minLength: 8)
+        Button("选择文件…") { state.choosePlaylistFile() }
+          .controlSize(.small)
+      }
+      ZStack(alignment: .topLeading) {
+        TextEditor(text: $state.playlistInput)
+          .font(.system(size: 12))
+          .frame(height: 70)
+          .scrollContentBackground(.hidden)
+          .padding(4)
+          .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.05)))
+          .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+              .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+          )
+        if state.playlistInput.isEmpty {
+          Text("粘贴网易云 / QQ / 酷狗 / 酷我歌单链接，或每行「歌名 - 歌手」…")
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .allowsHitTesting(false)
+        }
+      }
+      HStack(spacing: 8) {
+        Text("支持分享文本中自动提取链接；也可导入 txt / m3u / m3u8 / csv 文件")
+          .font(.system(size: 10))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        Button("开始批量下载") { state.startPlaylistBatchDownload() }
+          .controlSize(.small)
+          .disabled(
+            state.playlistInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              || state.isBatchPreparing
+          )
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 10)
+    .background(Color.primary.opacity(0.025))
+  }
+
+  private var batchProgressBar: some View {
+    HStack(spacing: 10) {
+      ProgressView(value: Double(state.batchDone), total: Double(max(state.batchTotal, 1)))
+        .frame(width: 160)
+      Text(batchProgressText)
+        .font(.system(size: 11).monospacedDigit())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+      Spacer(minLength: 8)
+      Button("停止准备") { state.cancelPlaylistBatchDownload() }
+        .controlSize(.small)
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 7)
+    .background(.bar)
+  }
+
+  private var batchProgressText: String {
+    guard state.batchTotal > 0 else { return "正在解析歌单…" }
+    let base = "批量准备 \(state.batchDone)/\(state.batchTotal)"
+    return state.batchFailed > 0 ? "\(base) · 失败 \(state.batchFailed)" : base
+  }
 }
 
 struct DownloadRow: View {
   @EnvironmentObject var state: AppState
+  @EnvironmentObject var downloads: DownloadManager
   let item: DownloadManager.Item
 
   var body: some View {
@@ -625,19 +712,19 @@ struct DownloadRow: View {
 
       switch item.state {
       case .done:
-        Button("显示") { state.downloads.reveal(item) }
+        Button("显示") { downloads.reveal(item) }
           .controlSize(.small)
       case .downloading, .queued:
-        Button("取消") { state.downloads.cancel(item) }
+        Button("取消") { downloads.cancel(item) }
           .controlSize(.small)
       case .failed:
         Button("重试") { state.download(item.song, quality: item.quality) }
           .controlSize(.small)
-        Button("移除") { state.downloads.remove(item) }
+        Button("移除") { downloads.remove(item) }
           .controlSize(.small)
       }
       Button {
-        state.downloads.remove(item)
+        downloads.remove(item)
       } label: {
         Image(systemName: "xmark")
           .font(.system(size: 9, weight: .semibold))
@@ -941,69 +1028,136 @@ struct PlayerBar: View {
 
 // MARK: - settings
 
+final class SettingsUIState: ObservableObject {
+  @Published var cacheSummary = ArtworkCache.describe()
+}
+
 struct SettingsView: View {
   @EnvironmentObject var state: AppState
+  @EnvironmentObject var downloads: DownloadManager
+  @StateObject private var ui = SettingsUIState()
 
   var body: some View {
     Form {
       Section("下载") {
-        LabeledContent("目录") {
+        LabeledContent("下载目录") {
           HStack(spacing: 8) {
-            Text(state.downloads.directory.path)
+            Text(downloads.directory.path)
               .font(.system(size: 11))
               .foregroundStyle(.secondary)
               .lineLimit(1)
               .truncationMode(.middle)
             Button("选择…") { chooseDirectory() }
               .controlSize(.small)
+            Button("打开") { downloads.openDirectory() }
+              .controlSize(.small)
           }
         }
-        LabeledContent("标签") {
-          Toggle("写入封面与歌词", isOn: $state.embedTags)
-            .toggleStyle(.checkbox)
-        }
-        LabeledContent("音质") {
+        LabeledContent("默认音质") {
           Picker("", selection: $state.quality) {
             ForEach(state.availableQualities(for: state.platform), id: \.self) { Text($0).tag($0) }
           }
           .labelsHidden()
           .frame(width: 110)
         }
+        LabeledContent("同时下载") {
+          Picker("", selection: $downloads.maxConcurrent) {
+            ForEach(1...6, id: \.self) { Text("\($0) 首").tag($0) }
+          }
+          .labelsHidden()
+          .frame(width: 90)
+        }
       }
+
+      Section("音频标签") {
+        Toggle("把封面和歌词写入音频文件", isOn: $state.embedTags)
+          .toggleStyle(.checkbox)
+        Text("MP3 / FLAC / M4A 会内嵌进单个文件；不支持写入的格式自动另存同名 .lrc 与封面图片。")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Toggle("同时另存 .lrc 歌词与封面图片", isOn: $state.saveSidecars)
+          .toggleStyle(.checkbox)
+        Text("勾选后即使已内嵌，也会在音频旁边额外保留独立文件。")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
       Section("音源") {
-        LabeledContent("目录") {
-          Text(state.sourceDirectory.path)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
+        LabeledContent("当前音源") {
+          let active = state.activeSource
+          VStack(alignment: .trailing, spacing: 2) {
+            Text(active?.info.name.isEmpty == false ? active!.info.name : "未加载")
+              .font(.system(size: 12))
+            if let active, !active.info.version.isEmpty || !active.info.author.isEmpty {
+              Text([active.info.version, active.info.author].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+          }
         }
-        LabeledContent("已加载") {
-          Text("\(state.loadedSources.count) 个 · \(state.supportedPlatforms.map(\.displayName).joined(separator: " / "))")
-            .font(.system(size: 12))
-            .foregroundStyle(.secondary)
+        LabeledContent("支持平台") {
+          if state.supportedPlatforms.isEmpty {
+            Text("—").font(.system(size: 12)).foregroundStyle(.secondary)
+          } else {
+            HStack(spacing: 4) {
+              ForEach(state.supportedPlatforms) { platform in
+                PlatformBadge(platform: platform, compact: true)
+              }
+            }
+          }
         }
-      }
-      Section("缓存") {
-        LabeledContent("封面缓存") {
+        LabeledContent("脚本目录") {
           HStack(spacing: 8) {
-            Text(ArtworkCache.describe())
-              .font(.system(size: 11).monospacedDigit())
+            Text(state.sourceDirectory.path)
+              .font(.system(size: 11))
               .foregroundStyle(.secondary)
-            Button("清除") { ArtworkCache.clear() }
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .textSelection(.enabled)
+            Button("打开") { NSWorkspace.shared.open(state.sourceDirectory) }
               .controlSize(.small)
           }
         }
+        Text("音源引擎按需加载，闲置 90 秒后自动释放内存；已加载 \(state.loadedSources.count) 个脚本。")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
+
+      Section("缓存") {
+        LabeledContent("封面缓存") {
+          HStack(spacing: 8) {
+            Text(ui.cacheSummary)
+              .font(.system(size: 11).monospacedDigit())
+              .foregroundStyle(.secondary)
+            Button("刷新") { ui.cacheSummary = ArtworkCache.describe() }
+              .controlSize(.small)
+            Button("清除") {
+              ArtworkCache.clear()
+              ui.cacheSummary = ArtworkCache.describe()
+            }
+            .controlSize(.small)
+          }
+        }
+      }
+
       Section("关于") {
         LabeledContent("版本") {
           Text("\(Brand.name) \(Brand.version) · SwiftUI + JavaScriptCore")
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
         }
+        LabeledContent("数据") {
+          Text("本地播放，不收集数据；音源脚本由用户自行导入。")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
       }
     }
     .formStyle(.grouped)
-    .frame(width: 470, height: 400)
+    .frame(width: 540, height: 570)
   }
 
   private func chooseDirectory() {
@@ -1013,7 +1167,7 @@ struct SettingsView: View {
     panel.canCreateDirectories = true
     panel.prompt = "选择"
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    state.downloads.directory = url
+    downloads.directory = url
   }
 }
 

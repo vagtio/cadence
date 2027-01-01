@@ -4,6 +4,7 @@ import Foundation
 import LxSourceKit
 import SwiftUI
 
+#if DEBUG
 /// Headless end-to-end check of the non-UI stack:
 /// 音源 load → per-platform search → resolve → lyric → download → decode → play.
 ///
@@ -31,6 +32,38 @@ enum SelfTest {
     }
     if CommandLine.arguments.contains("--cover-test") {
       Task { @MainActor in await coverTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--switch-test") {
+      Task { @MainActor in await switchTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--race-test") {
+      Task { @MainActor in await raceTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--tab-test") {
+      Task { @MainActor in await tabTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--fallback-test") {
+      Task { @MainActor in await fallbackTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--embed-test") {
+      Task { @MainActor in await embedTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--download-test") {
+      Task { @MainActor in await downloadTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--playlist-test") {
+      Task { @MainActor in await playlistTest(); exit(0) }
+      return
+    }
+    if CommandLine.arguments.contains("--audio-test") {
+      Task { @MainActor in await audioTest(); exit(0) }
       return
     }
     if CommandLine.arguments.contains("--window-test") {
@@ -136,6 +169,516 @@ enum SelfTest {
         print("detail bytes=\(data.count)  \(String(decoding: data.prefix(120), as: UTF8.self))")
       }
     }
+  }
+
+  /// Reproduces the reported QQ 503: Celebrity (IU) on 萤 must fail over to 焰.
+  @MainActor
+  private static func switchTest() async {
+    let state = AppState()
+    await state.loadSourcesFromDisk()
+    if let star = state.loadedSources.first(where: { $0.info.name.contains("星海") })?.id {
+      state.activeSourceID = star
+    }
+    guard let txSong = try? await MusicSearch.search("IU Celebrity", on: .tx, limit: 3)
+      .first(where: { $0.name == "Celebrity" }) else {
+      log("switch   FAIL  could not find QQ source song")
+      exit(1)
+    }
+    log("switch   source=\(state.activeSource?.info.name ?? "none")  original=\(txSong.platform.displayName) \(txSong.name) — \(txSong.singer)")
+
+    let started = Date()
+    do {
+      let resolved = try await state.resolvePlayback(song: txSong, requestedQuality: "flac")
+      let elapsed = Date().timeIntervalSince(started)
+      log(String(format: "switch   %.0f ms  %@ → %@  quality=%@  url=%@",
+                 elapsed * 1000, txSong.platform.displayName,
+                 resolved.song.platform.displayName, resolved.quality,
+                 String(resolved.url.absoluteString.prefix(64))))
+
+      // Exercise the UI adoption path: row, platform tab and current song follow the match.
+      state.songs = [txSong]
+      state.selection = txSong.id
+      state.play(txSong)
+      let deadline = Date().addingTimeInterval(20)
+      while Date() < deadline {
+        if let current = state.currentSong, current.platform != .tx { break }
+        if state.message.hasPrefix("取链失败") { break }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+      let currentPlatform = state.currentSong?.platform
+      let ok = resolved.song.platform != .tx
+        && resolved.quality == "flac"
+        && currentPlatform != nil && currentPlatform != .tx
+        && state.songs.first?.platform == currentPlatform
+        && state.platform == currentPlatform
+      log("switch   result    \(ok ? "PASS" : "FAIL")  current=\(state.currentSong?.platform.displayName ?? "-")  tab=\(state.platform.displayName)  message=\(state.message)")
+      if !ok { exit(1) }
+    } catch {
+      log("switch   FAIL  \(error.localizedDescription)")
+      exit(1)
+    }
+  }
+
+  /// Two play clicks in quick succession must not collide with
+  /// "上一个请求还没结束": the older resolve is cancelled and the newer wins.
+  @MainActor
+  private static func raceTest() async {
+    let state = AppState()
+    await state.loadSourcesFromDisk()
+    if let star = state.loadedSources.first(where: { $0.info.name.contains("星海") })?.id {
+      state.activeSourceID = star
+    }
+    guard let songs = try? await MusicSearch.search("IU", on: .wy, limit: 3), songs.count >= 2 else {
+      log("race     FAIL  could not find two wy songs")
+      exit(1)
+    }
+    let first = songs[0]
+    let second = songs[1]
+    state.play(first)
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    state.play(second)
+    let deadline = Date().addingTimeInterval(15)
+    while Date() < deadline {
+      if state.audio.isPlaying, state.currentSong?.id == second.id { break }
+      if state.message.hasPrefix("取链失败") { break }
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    let ok = state.currentSong?.id == second.id
+      && !state.message.contains("上一个请求还没结束")
+      && !state.message.hasPrefix("取链失败")
+    log("race     result    \(ok ? "PASS" : "FAIL")  current=\(state.currentSong?.name ?? "-")  playing=\(state.audio.isPlaying)  message=\(state.message)")
+    state.audio.stop()
+    if !ok { exit(1) }
+  }
+
+  /// Clicking a platform tab must re-run the current keyword search on that platform.
+  @MainActor
+  private static func tabTest() async {
+    let state = AppState()
+    await state.loadSourcesFromDisk()
+    guard state.supportedPlatforms.contains(.wy), state.supportedPlatforms.contains(.tx) else {
+      log("tab      FAIL  source does not support wy/tx")
+      exit(1)
+    }
+    state.keyword = "IU"
+    try? await Task.sleep(nanoseconds: 650_000_000)
+    await waitSearchSettled(state, timeout: 15)
+    let startPlatform = state.platform
+    log("tab      start   \(startPlatform.displayName) -> \(state.songs.count) songs  message=\(state.message)")
+    var ok = !state.songs.isEmpty
+
+    let firstTarget: Platform = startPlatform == .wy ? .tx : .wy
+    let secondTarget: Platform = firstTarget == .wy ? .tx : .wy
+
+    state.platform = firstTarget
+    await waitSearchSettled(state, timeout: 15)
+    let firstOK = !state.songs.isEmpty
+      && state.songs.allSatisfy { $0.platform == firstTarget }
+      && state.message.contains(firstTarget.displayName)
+    log("tab      switch  \(firstTarget.displayName) -> \(state.songs.count) songs  message=\(state.message)")
+    ok = ok && firstOK
+
+    state.platform = secondTarget
+    await waitSearchSettled(state, timeout: 15)
+    let secondOK = !state.songs.isEmpty
+      && state.songs.allSatisfy { $0.platform == secondTarget }
+      && state.message.contains(secondTarget.displayName)
+    log("tab      switch  \(secondTarget.displayName) -> \(state.songs.count) songs  message=\(state.message)")
+    ok = ok && secondOK
+
+    log("tab      result  \(ok ? "PASS" : "FAIL")")
+    if !ok { exit(1) }
+  }
+
+  @MainActor
+  private static func waitSearchSettled(_ state: AppState, timeout: TimeInterval) async {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if state.isSearching {
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        continue
+      }
+      try? await Task.sleep(nanoseconds: 150_000_000)
+      if !state.isSearching { return }
+    }
+  }
+
+  /// Reproduces the fish_music setup: a wy song fails on the active script,
+  /// auto-switch must move to another platform via a backup script quickly, and
+  /// clicking another song afterwards must actually switch playback.
+  @MainActor
+  private static func fallbackTest() async {
+    let state = AppState()
+    await state.loadSourcesFromDisk()
+    guard let fish = state.loadedSources.first(where: {
+      $0.info.name.lowercased().contains("fish") || $0.id.contains("大鱼")
+    })?.id, state.loadedSources.contains(where: { $0.info.name.contains("星海") }) else {
+      log("fallback FAIL  need fish_music + 星海 sources")
+      exit(1)
+    }
+    state.activeSourceID = fish
+    guard let songs = try? await MusicSearch.search("IU", on: .wy, limit: 5), songs.count >= 3 else {
+      log("fallback FAIL  not enough wy songs")
+      exit(1)
+    }
+    state.platform = .wy
+    state.songs = songs
+
+    let started = Date()
+    state.play(songs[0])
+    let deadline = Date().addingTimeInterval(12)
+    while Date() < deadline {
+      if let current = state.currentSong, current.platform != .wy { break }
+      if state.message.hasPrefix("取链失败") { break }
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    let elapsed = Date().timeIntervalSince(started)
+    let currentPlatform = state.currentSong?.platform
+    let firstOK = currentPlatform != nil && currentPlatform != .wy && !state.message.hasPrefix("取链失败")
+    log(String(format: "fallback first   %.1fs current=%@(%@) tab=%@ playing=%@ msg=%@",
+               elapsed, state.currentSong?.name ?? "-",
+               currentPlatform?.displayName ?? "-", state.platform.displayName,
+               state.audio.isPlaying ? "yes" : "no", state.message))
+
+    guard let target = currentPlatform,
+          let platformSongs = try? await MusicSearch.search("IU", on: target, limit: 8),
+          platformSongs.count >= 2 else {
+      log("fallback FAIL  no next song on \(currentPlatform?.displayName ?? "-")")
+      exit(1)
+    }
+    state.songs = platformSongs
+    let previousName = state.currentSong?.name ?? ""
+    let picks = Array(platformSongs.filter { $0.name != previousName }.prefix(2))
+    var secondOK = picks.count >= 2
+    for pick in picks {
+      state.play(pick)
+      let deadline2 = Date().addingTimeInterval(12)
+      while Date() < deadline2 {
+        if state.currentSong?.name == pick.name, state.audio.isPlaying { break }
+        if state.message.hasPrefix("取链失败") { break }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+      let pickedOK = state.currentSong?.name == pick.name && !state.message.hasPrefix("取链失败")
+      log("fallback next    wanted=\(pick.name) current=\(state.currentSong?.name ?? "-")(\(state.currentSong?.platform.displayName ?? "-")) playing=\(state.audio.isPlaying) ok=\(pickedOK) msg=\(state.message)")
+      secondOK = secondOK && pickedOK
+    }
+
+    let ok = firstOK && secondOK && elapsed < 8
+    log(String(format: "fallback result  %@  (%.1fs)", ok ? "PASS" : "FAIL", elapsed))
+    state.audio.stop()
+    if !ok { exit(1) }
+  }
+
+  /// Verifies single-file embedding for FLAC (Vorbis comment + PICTURE) and M4A.
+  @MainActor
+  private static func embedTest() async {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cadence-embed-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let source = "/System/Library/Sounds/Ping.aiff"
+    let wav = dir.appendingPathComponent("in.wav")
+    let flac = dir.appendingPathComponent("in.flac")
+    let m4a = dir.appendingPathComponent("in.m4a")
+    guard runProcess("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16", source, wav.path]),
+          runProcess("/usr/bin/afconvert", ["-f", "flac", "-d", "flac", wav.path, flac.path]),
+          runProcess("/usr/bin/afconvert", ["-f", "m4af", "-d", "aac", wav.path, m4a.path]) else {
+      log("embed    FAIL  afconvert could not create fixtures")
+      exit(1)
+    }
+
+    let image = NSImage(size: NSSize(width: 64, height: 64))
+    image.lockFocus()
+    NSColor.systemPurple.setFill()
+    NSRect(x: 0, y: 0, width: 64, height: 64).fill()
+    image.unlockFocus()
+    let cover = NSBitmapImageRep(data: image.tiffRepresentation!)?
+      .representation(using: .png, properties: [:]) ?? Data()
+    let lyrics = "[00:01.00]第一行\n[00:02.00]第二行"
+    let tags = MetadataWriter.Tags(
+      title: "测试标题", artist: "IU", album: "测试专辑",
+      lyrics: lyrics, cover: cover, coverMime: "image/png"
+    )
+
+    let flacOK = await MetadataWriter.embed(tags, into: flac)
+    let flacInfo = flacSummary(flac)
+    let flacAudio = try? AVAudioFile(forReading: flac)
+    let flacPass = flacOK
+      && flacInfo.comments.contains("TITLE=测试标题")
+      && flacInfo.comments.contains("ARTIST=IU")
+      && flacInfo.comments.contains("ALBUM=测试专辑")
+      && flacInfo.comments.contains("LYRICS=\(lyrics)")
+      && flacInfo.pictures == 1
+      && flacInfo.commentBlocks == 1
+      && (flacAudio?.length ?? 0) > 0
+    _ = await MetadataWriter.embed(tags, into: flac)
+    let secondInfo = flacSummary(flac)
+    let idempotent = secondInfo.comments.count == flacInfo.comments.count
+      && secondInfo.pictures == 1 && secondInfo.commentBlocks == 1
+    log("embed    flac    \(flacPass && idempotent ? "PASS" : "FAIL")  created=\(flacOK) blocks=\(flacInfo.commentBlocks) pictures=\(flacInfo.pictures) idempotent=\(idempotent) audio=\(flacAudio?.length ?? -1) comments=\(flacInfo.comments.map { $0.prefix(24) })")
+
+    let m4aOK = await MetadataWriter.embed(tags, into: m4a)
+    var m4aPass = false
+    var detail = ""
+    do {
+      let asset = AVURLAsset(url: m4a)
+      let common = try await asset.load(.commonMetadata)
+      var title = ""
+      var artist = ""
+      var artwork = 0
+      for item in common {
+        let value = try? await item.load(.value)
+        switch item.commonKey {
+        case .commonKeyTitle: title = value as? String ?? ""
+        case .commonKeyArtist: artist = value as? String ?? ""
+        case .commonKeyArtwork: artwork = ((value as? Data)?.isEmpty == false) ? 1 : 0
+        default: break
+        }
+      }
+      let all = try await asset.load(.metadata)
+      let lyricItems = AVMetadataItem.metadataItems(
+        from: all, filteredByIdentifier: .iTunesMetadataLyrics
+      )
+      let lyricValue = (try? await lyricItems.first?.load(.stringValue)) as? String ?? ""
+      let duration = try await asset.load(.duration).seconds
+      m4aPass = m4aOK && title == "测试标题" && artist == "IU" && artwork == 1
+        && lyricValue == lyrics && duration > 0.5
+      detail = "title=\(title) artist=\(artist) artwork=\(artwork) lyrics=\(lyricValue.replacingOccurrences(of: "\n", with: "/")) dur=\(String(format: "%.1f", duration))"
+    } catch {
+      detail = error.localizedDescription
+    }
+    log("embed    m4a     \(m4aPass ? "PASS" : "FAIL")  \(detail)")
+
+    let ok = flacPass && idempotent && m4aPass
+    log("embed    result  \(ok ? "PASS" : "FAIL")")
+    if !ok { exit(1) }
+  }
+
+  private static func runProcess(_ path: String, _ args: [String]) -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = args
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+      try process.run()
+      process.waitUntilExit()
+      return process.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
+
+  private static func flacSummary(_ url: URL) -> (comments: [String], pictures: Int, commentBlocks: Int) {
+    guard let data = try? Data(contentsOf: url), data.starts(with: Data("fLaC".utf8)) else {
+      return ([], 0, 0)
+    }
+    var offset = 4
+    var comments: [String] = []
+    var pictures = 0
+    var commentBlocks = 0
+    while offset + 4 <= data.count {
+      let header = data[offset]
+      let type = header & 0x7F
+      let length = Int(data[offset + 1]) << 16 | Int(data[offset + 2]) << 8 | Int(data[offset + 3])
+      let start = offset + 4
+      guard start + length <= data.count else { break }
+      let block = data.subdata(in: start..<(start + length))
+      if type == 6 { pictures += 1 }
+      if type == 4 {
+        commentBlocks += 1
+        var position = 0
+        func readU32() -> Int? {
+          guard position + 4 <= block.count else { return nil }
+          let value = Int(block[position]) | Int(block[position + 1]) << 8
+            | Int(block[position + 2]) << 16 | Int(block[position + 3]) << 24
+          position += 4
+          return value
+        }
+        if let vendorLength = readU32(), position + vendorLength <= block.count {
+          position += vendorLength
+          if let count = readU32() {
+            for _ in 0..<count {
+              guard let itemLength = readU32(), position + itemLength <= block.count else { break }
+              comments.append(String(decoding: block[position..<(position + itemLength)], as: UTF8.self))
+              position += itemLength
+            }
+          }
+        }
+      }
+      offset = start + length
+      if header & 0x80 != 0 { break }
+    }
+    return (comments, pictures, commentBlocks)
+  }
+
+  /// Exercises the real DownloadManager against a local HTTP server: the
+  /// downloaded FLAC must keep audio + tags in one file with no sidecars.
+  @MainActor
+  private static func downloadTest() async {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cadence-download-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let wav = dir.appendingPathComponent("in.wav")
+    let sourceFlac = dir.appendingPathComponent("in.flac")
+    guard runProcess("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16", "/System/Library/Sounds/Ping.aiff", wav.path]),
+          runProcess("/usr/bin/afconvert", ["-f", "flac", "-d", "flac", wav.path, sourceFlac.path]) else {
+      log("download FAIL  fixture conversion failed")
+      exit(1)
+    }
+    let serverDir = dir.appendingPathComponent("server", isDirectory: true)
+    try? FileManager.default.createDirectory(at: serverDir, withIntermediateDirectories: true)
+    let served = serverDir.appendingPathComponent("track.flac")
+    try? FileManager.default.copyItem(at: sourceFlac, to: served)
+
+    let port = 18973
+    let server = Process()
+    server.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    server.arguments = ["-m", "http.server", "\(port)", "--bind", "127.0.0.1", "--directory", serverDir.path]
+    server.standardOutput = FileHandle.nullDevice
+    server.standardError = FileHandle.nullDevice
+    try? server.run()
+    defer { server.terminate() }
+    try? await Task.sleep(nanoseconds: 500_000_000)
+
+    let image = NSImage(size: NSSize(width: 64, height: 64))
+    image.lockFocus()
+    NSColor.systemTeal.setFill()
+    NSRect(x: 0, y: 0, width: 64, height: 64).fill()
+    image.unlockFocus()
+    let cover = NSBitmapImageRep(data: image.tiffRepresentation!)?
+      .representation(using: .png, properties: [:]) ?? Data()
+    let lyrics = "[00:01.00]第一行\n[00:02.00]第二行"
+    let tags = MetadataWriter.Tags(
+      title: "测试歌曲", artist: "IU", album: "测试专辑",
+      lyrics: lyrics, cover: cover, coverMime: "image/png"
+    )
+
+    let manager = DownloadManager(persistsDirectory: false)
+    manager.directory = dir.appendingPathComponent("out", isDirectory: true)
+    let song = Song(
+      platform: .wy, key: "download-test", name: "测试歌曲", singer: "IU",
+      album: "测试专辑", duration: 30, picture: nil, ids: [:]
+    )
+    guard let url = URL(string: "http://127.0.0.1:\(port)/track.flac") else { exit(1) }
+    manager.begin(song: song, sourceURL: url, quality: "flac", tags: tags, sidecars: false)
+
+    let deadline = Date().addingTimeInterval(15)
+    while Date() < deadline {
+      if let item = manager.items.first {
+        switch item.state {
+        case .done:
+          guard let file = item.fileURL else {
+            log("download FAIL  done without fileURL")
+            exit(1)
+          }
+          let info = flacSummary(file)
+          let commentsOK = info.comments.contains("TITLE=测试歌曲")
+            && info.comments.contains("LYRICS=\(lyrics)")
+          let coverOK = info.pictures == 1
+          let audioOK = (try? AVAudioFile(forReading: file))?.length ?? 0 > 0
+          let sidecar = file.deletingPathExtension().appendingPathExtension("lrc")
+          let noSidecars = !FileManager.default.fileExists(atPath: sidecar.path)
+          let extrasOK = item.extras?.contains("已内嵌封面与歌词") ?? false
+          let ok = commentsOK && coverOK && audioOK && noSidecars && extrasOK
+          log("download result  \(ok ? "PASS" : "FAIL")  file=\(file.lastPathComponent) extras=\(item.extras ?? "-") comments=\(commentsOK) cover=\(coverOK) audio=\(audioOK) sidecars=\(!noSidecars)")
+          if !ok { exit(1) }
+          return
+        case .failed(let message):
+          log("download FAIL  \(message)")
+          exit(1)
+        default:
+          break
+        }
+      }
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    log("download FAIL  timeout")
+    exit(1)
+  }
+
+  /// Verifies playlist link parsing (网易云 / QQ / 酷狗 / 酷我) and the batch
+  /// preparation pipeline that feeds multiple songs into DownloadManager.
+  @MainActor
+  private static func playlistTest() async {
+    var failures: [String] = []
+    let urls: [(String, String, Int)] = [
+      ("网易云", "https://music.163.com/playlist?id=3778678", 10),
+      ("QQ", "https://y.qq.com/n/ryqq/playlist/3932099098", 1),
+      ("酷狗", "https://www.kugou.com/yy/special/single/313451.html", 10),
+      ("酷我", "https://www.kuwo.cn/playlist_detail/2858093057", 10),
+    ]
+    for (label, link, minimum) in urls {
+      do {
+        let parsed = try await PlaylistImporter.load(input: link, preferredPlatform: .wy, supported: Platform.allCases)
+        let ok = parsed.songs.count >= minimum
+        log("playlist \(label)    \(ok ? "PASS" : "FAIL")  \(parsed.songs.count) songs  \(parsed.name)")
+        if !ok { failures.append(label) }
+      } catch {
+        log("playlist \(label)    FAIL  \(error.localizedDescription)")
+        failures.append(label)
+      }
+    }
+    do {
+      let parsed = try await PlaylistImporter.load(
+        input: "IU - Blueming\nIU - Celebrity",
+        preferredPlatform: .wy,
+        supported: Platform.allCases
+      )
+      log("playlist text    \(parsed.songs.count >= 1 ? "PASS" : "FAIL")  \(parsed.songs.count) songs")
+      if parsed.songs.count < 1 { failures.append("text") }
+    } catch {
+      log("playlist text    FAIL  \(error.localizedDescription)")
+      failures.append("text")
+    }
+
+    let state = AppState()
+    await state.loadSourcesFromDisk()
+    if let star = state.loadedSources.first(where: { $0.info.name.contains("星海") })?.id {
+      state.activeSourceID = star
+    }
+    state.quality = "128k"
+    state.playlistInput = "IU - Blueming\nIU - Celebrity"
+    state.startPlaylistBatchDownload()
+    let deadline = Date().addingTimeInterval(20)
+    while Date() < deadline {
+      if !state.isBatchPreparing, state.batchTotal > 0 { break }
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    let batchOK = state.batchTotal >= 1 && state.batchDone >= 1
+      && state.batchFailed < state.batchTotal && !state.downloads.items.isEmpty
+    log("playlist batch   \(batchOK ? "PASS" : "FAIL")  total=\(state.batchTotal) done=\(state.batchDone) failed=\(state.batchFailed) items=\(state.downloads.items.count) msg=\(state.message)")
+    if !batchOK { failures.append("batch") }
+    for item in state.downloads.items { state.downloads.cancel(item) }
+    state.audio.stop()
+
+    let ok = failures.isEmpty
+    log("playlist result  \(ok ? "PASS" : "FAIL")  failures=\(failures)")
+    if !ok { exit(1) }
+  }
+
+  @MainActor
+  private static func audioTest() async {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("cadence-audio-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let wav = dir.appendingPathComponent("tone.wav")
+    guard runProcess("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16", "/System/Library/Sounds/Ping.aiff", wav.path]) else {
+      log("audio    FAIL  fixture failed")
+      exit(1)
+    }
+    let engine = AudioEngine()
+    engine.playFile(wav, title: "tone")
+    try? await Task.sleep(nanoseconds: 1_200_000_000)
+    let ok = engine.isPlaying && engine.position > 0.1 && engine.duration > 0
+    log(String(format: "audio    %@  playing=%@ position=%.2fs duration=%.1fs",
+               ok ? "PASS" : "FAIL", engine.isPlaying ? "yes" : "no", engine.position, engine.duration))
+    engine.stop()
+    if !ok { exit(1) }
   }
 
   /// Verifies the close button hides (instead of destroying) the window and that
@@ -481,7 +1024,7 @@ extension SelfTest {
     log("snapshot  model: \(state.loadedSources.count) sources, \(state.platform.displayName), \(state.songs.count) songs, \(state.lyrics.count) lyric lines")
 
     await render(
-      ContentView().environmentObject(state).environmentObject(state.audio),
+      ContentView().environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads),
       size: CGSize(width: 1160, height: 720),
       to: path
     )
@@ -564,3 +1107,4 @@ extension SelfTest {
       .write(to: URL(fileURLWithPath: path.replacingOccurrences(of: ".png", with: ".pdf")))
   }
 }
+#endif

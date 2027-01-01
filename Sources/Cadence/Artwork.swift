@@ -1,25 +1,24 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// Album art with a two-level cache (memory + disk). Covers are fetched lazily by
 /// `CoverAPI`, which falls back to matching the track on 网易云 when the search
 /// source has no artwork of its own.
 @MainActor
-final class ArtworkStore: ObservableObject {
+final class ArtworkStore {
   static let shared = ArtworkStore()
-
-  /// Bumped whenever an image lands, so views re-render without us retaining them.
-  @Published private(set) var revision = 0
 
   private let memory = NSCache<NSString, NSImage>()
   private let queue = DispatchQueue(label: "dev.cadence.player.artwork", qos: .utility)
-  private let thumbnails = DispatchQueue(label: "dev.cadence.player.artwork.thumbs", qos: .utility)
   private var pending: [Song] = []
+  private var pendingKeys: Set<String> = []
   private var inFlight: Set<String> = []
   private var writing: Set<String> = []
+  private var callbacks: [String: [(NSImage) -> Void]] = [:]
   private let directory: URL
-  /// Small on purpose: rows and the player bar never need more than this.
-  private let maxConcurrent = 2
+  /// Covers only run when a row becomes visible; four at a time keeps scrolling smooth.
+  private let maxConcurrent = 4
   private let maxPixels: CGFloat = 256
 
   private init() {
@@ -29,23 +28,26 @@ final class ArtworkStore: ObservableObject {
     directory = caches.appendingPathComponent("Cadence/Artwork", isDirectory: true)
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     memory.countLimit = 48
+    memory.totalCostLimit = 24 * 1024 * 1024
   }
 
   func image(for song: Song) -> NSImage? {
     memory.object(forKey: song.id as NSString)
   }
 
-  /// Queues a lookup. Ordering is FIFO and only a few run at once, so a list of
-  /// 30 rows trickles in instead of firing 30 lookups at the network.
-  func load(_ song: Song) {
+  /// Queues a lookup. Only visible rows call this, and views get their update
+  /// through the completion instead of a global objectWillChange fan-out.
+  func load(_ song: Song, completion: ((NSImage) -> Void)? = nil) {
     let key = song.id
-    guard image(for: song) == nil, !inFlight.contains(key), !writing.contains(key) else { return }
-    let file = file(for: song)
-    if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
-      memory.setObject(image, forKey: key as NSString)
-      revision &+= 1
+    if let image = image(for: song) {
+      completion?(image)
       return
     }
+    if let completion {
+      callbacks[key, default: []].append(completion)
+    }
+    guard !pendingKeys.contains(key), !inFlight.contains(key), !writing.contains(key) else { return }
+    pendingKeys.insert(key)
     pending.append(song)
     drain()
   }
@@ -54,46 +56,71 @@ final class ArtworkStore: ObservableObject {
     while inFlight.count < maxConcurrent, !pending.isEmpty {
       let song = pending.removeFirst()
       let key = song.id
+      pendingKeys.remove(key)
       inFlight.insert(key)
-      Task { [weak self] in
-        guard let self else { return }
+      let file = file(for: song)
+      let maxPixels = self.maxPixels
+      Task.detached(priority: .utility) { [weak self] in
+        // Disk first: cached covers skip the network entirely.
+        if let data = try? Data(contentsOf: file),
+           let cg = Self.decodeThumbnail(data, maxPixels: maxPixels) {
+          let image = await MainActor.run {
+            NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+          }
+          await self?.complete(song: song, key: key, image: image, networkData: nil)
+          return
+        }
         let data = await CoverAPI.coverData(for: song, size: 300)
-        self.inFlight.remove(key)
-        if let data, let image = self.downscale(data) {
-          self.memory.setObject(image, forKey: key as NSString)
-          self.revision &+= 1
-          self.writing.insert(key)
-          let file = self.file(for: song)
-          self.queue.async {
-            try? data.write(to: file)
-            Task { @MainActor in self.writing.remove(key) }
+        var image: NSImage?
+        if let data, let cg = Self.decodeThumbnail(data, maxPixels: maxPixels) {
+          image = await MainActor.run {
+            NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
           }
         }
-        self.drain()
+        await self?.complete(song: song, key: key, image: image, networkData: image == nil ? nil : data)
       }
     }
+  }
+
+  private func complete(song: Song, key: String, image: NSImage?, networkData: Data?) {
+    inFlight.remove(key)
+    if let image {
+      let cost = Int(max(image.size.width, 1) * max(image.size.height, 1) * 4)
+      memory.setObject(image, forKey: key as NSString, cost: cost)
+      if let waiting = callbacks.removeValue(forKey: key) {
+        for callback in waiting { callback(image) }
+      }
+      if let networkData {
+        writing.insert(key)
+        let file = file(for: song)
+        queue.async { [weak self] in
+          try? networkData.write(to: file)
+          Task { @MainActor in self?.writing.remove(key) }
+        }
+      }
+    } else {
+      callbacks.removeValue(forKey: key)
+    }
+    drain()
   }
 
   func clearMemory() {
     memory.removeAllObjects()
     pending.removeAll()
-    revision &+= 1
+    pendingKeys.removeAll()
+    callbacks.removeAll()
   }
 
-  /// Decodes and shrinks before caching: a 500×500 cover costs ~1 MB resident,
-  /// and a list of them is what made the app fat.
-  private func downscale(_ data: Data) -> NSImage? {
-    guard let image = NSImage(data: data), image.size.width > 0 else { return nil }
-    let longest = max(image.size.width, image.size.height)
-    guard longest > maxPixels else { return image }
-    let scale = maxPixels / longest
-    let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
-    let thumb = NSImage(size: size)
-    thumb.lockFocus()
-    NSGraphicsContext.current?.imageInterpolation = .high
-    image.draw(in: NSRect(origin: .zero, size: size))
-    thumb.unlockFocus()
-    return thumb
+  /// Decodes and shrinks off the main thread: a 500×500 cover costs ~1 MB resident.
+  private nonisolated static func decodeThumbnail(_ data: Data, maxPixels: CGFloat) -> CGImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: Int(maxPixels),
+      kCGImageSourceShouldCacheImmediately: true,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
   }
 
   private func file(for song: Song) -> URL {
@@ -104,18 +131,22 @@ final class ArtworkStore: ObservableObject {
   }
 }
 
+final class ArtworkViewState: ObservableObject {
+  @Published var image: NSImage?
+  var songID: String?
+}
+
 struct ArtworkView: View {
   let song: Song?
   var size: CGFloat
   var corner: CGFloat = 6
-  /// Off for list rows: fetching a cover per row would mean dozens of lookups.
   var autoLoad = false
 
-  @ObservedObject private var store = ArtworkStore.shared
+  @StateObject private var ui = ArtworkViewState()
 
   var body: some View {
     Group {
-      if let song, let image = store.image(for: song) {
+      if let image = ui.image {
         Image(nsImage: image)
           .resizable()
           .interpolation(.high)
@@ -147,7 +178,22 @@ struct ArtworkView: View {
     )
     .shadow(color: .black.opacity(0.22), radius: size >= 44 ? 8 : 2, x: 0, y: size >= 44 ? 3 : 1)
     .task(id: song?.id) {
-      if let song, autoLoad { store.load(song) }
+      ui.songID = song?.id
+      guard let song else {
+        ui.image = nil
+        return
+      }
+      if let cached = ArtworkStore.shared.image(for: song) {
+        ui.image = cached
+        return
+      }
+      ui.image = nil
+      guard autoLoad else { return }
+      let loader = ui
+      ArtworkStore.shared.load(song) { [weak loader] image in
+        guard let loader, loader.songID == song.id else { return }
+        loader.image = image
+      }
     }
   }
 }

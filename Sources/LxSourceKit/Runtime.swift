@@ -21,6 +21,13 @@ public final class LXEngine {
   public var onResult: ((Bool, String) -> Void)?
   public var onLog: ((String) -> Void)?
 
+  deinit {
+    timers.values.forEach { $0.cancel() }
+    tasks.values.forEach { $0.cancel() }
+    requestTimeouts.values.forEach { $0.cancel() }
+    session.invalidateAndCancel()
+  }
+
   public init(verbose: Bool = false) throws {
     self.verbose = verbose
     // A private virtual machine per 音源 keeps heaps and GC separate, so
@@ -126,8 +133,8 @@ public final class LXEngine {
     }
     setBlock("onInited", unsafeBitCast(inited, to: AnyObject.self))
 
-    let result: @convention(block) (Bool, String) -> Void = { [weak self] ok, payload in
-      self?.handleResult(ok, payload)
+    let result: @convention(block) (Int, Bool, String) -> Void = { [weak self] id, ok, payload in
+      self?.handleResult(id, ok, payload)
     }
     setBlock("onResult", unsafeBitCast(result, to: AnyObject.self))
 
@@ -309,7 +316,9 @@ public final class LXEngine {
   }
 
   private var initContinuation: CheckedContinuation<Void, Error>?
-  private var resultContinuation: CheckedContinuation<[String: Any], Error>?
+  private var requestSequence = 0
+  private var resultContinuations: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+  private var requestTimeouts: [Int: DispatchWorkItem] = [:]
   private var didInit = false
 
   public private(set) var scriptInfo = ScriptInfo(name: "", description: "", version: "", author: "", homepage: "")
@@ -336,25 +345,59 @@ public final class LXEngine {
 
   /// Resolve a playable URL for one song through the loaded script.
   public func resolve(source: String, quality: String, musicInfo: [String: Any], timeout: TimeInterval = 25) async throws -> String {
-    guard resultContinuation == nil else { throw LxError.bridge("上一个请求还没结束") }
     let info: [String: Any] = ["type": quality, "musicInfo": musicInfo]
     let data = try JSONSerialization.data(withJSONObject: info)
     let infoJSON = String(data: data, encoding: .utf8) ?? "{}"
+    try Task.checkCancellation()
+    return try await resolveOnMain(source: source, infoJSON: infoJSON, timeout: timeout)
+  }
 
-    let payload: [String: Any] = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: Any], Error>) in
-      finished = false
-      resultContinuation = continuation
-      invokeRequest(source: source, action: "musicUrl", infoJSON: infoJSON)
-      DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
-        guard let self, let pending = self.resultContinuation else { return }
-        self.resultContinuation = nil
-        pending.resume(throwing: LxError.bridge("取链超时（\(Int(timeout))s）"))
+  /// JSContext and the request bookkeeping are main-thread confined. Keep the
+  /// continuation setup, script call and cancellation on the main actor so
+  /// concurrent platform attempts cannot touch them from worker threads.
+  @MainActor
+  private func resolveOnMain(source: String, infoJSON: String, timeout: TimeInterval) async throws -> String {
+    let id = nextRequestID()
+    let payload: [String: Any] = try await withTaskCancellationHandler(
+      operation: {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String: Any], Error>) in
+          finished = false
+          resultContinuations[id] = continuation
+          invokeRequest(id: id, source: source, action: "musicUrl", infoJSON: infoJSON)
+          let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, let pending = self.resultContinuations.removeValue(forKey: id) else { return }
+            self.requestTimeouts[id] = nil
+            pending.resume(throwing: LxError.bridge("取链超时（\(Int(timeout))s）"))
+          }
+          requestTimeouts[id] = timeoutItem
+          DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+          if Task.isCancelled {
+            cancelPending(id: id, reason: "取链已取消")
+          }
+        }
+      },
+      onCancel: { [weak self] in
+        Task { @MainActor in
+          self?.cancelPending(id: id, reason: "取链已取消")
+        }
       }
-    }
+    )
     guard let url = payload["url"] as? String, !url.isEmpty else {
       throw LxError.bridge("音源没有返回播放地址")
     }
     return url
+  }
+
+  private func nextRequestID() -> Int {
+    requestSequence += 1
+    return requestSequence
+  }
+
+  private func cancelPending(id: Int, reason: String) {
+    requestTimeouts[id]?.cancel()
+    requestTimeouts[id] = nil
+    guard let pending = resultContinuations.removeValue(forKey: id) else { return }
+    pending.resume(throwing: LxError.bridge(reason))
   }
 
   private func handleInited(_ json: String) {
@@ -379,11 +422,12 @@ public final class LXEngine {
     }
   }
 
-  private func handleResult(_ ok: Bool, _ payload: String) {
+  private func handleResult(_ id: Int, _ ok: Bool, _ payload: String) {
     finished = true
+    requestTimeouts[id]?.cancel()
+    requestTimeouts[id] = nil
     onResult?(ok, payload)
-    guard let continuation = resultContinuation else { return }
-    resultContinuation = nil
+    guard let continuation = resultContinuations.removeValue(forKey: id) else { return }
     if ok, let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any] {
       continuation.resume(returning: object)
     } else {
@@ -424,8 +468,14 @@ public final class LXEngine {
     }
   }
 
+  private func invokeRequest(id: Int, source: String, action: String, infoJSON: String) {
+    callJS("__lx_invokeRequest", [id, source, action, infoJSON])
+  }
+
+  /// Synchronous helper used by the CLI spike: fire one request and let the
+  /// caller `spin` until `finished`. App code should use `resolve` instead.
   public func invokeRequest(source: String, action: String, infoJSON: String) {
-    callJS("__lx_invokeRequest", [source, action, infoJSON])
+    invokeRequest(id: nextRequestID(), source: source, action: action, infoJSON: infoJSON)
   }
 
   /// Pump the main run loop until the request settles or the deadline passes.

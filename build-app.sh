@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CONFIG="${1:-release}"
-# Apple Silicon only: the app ships arm64, which keeps the bundle at 1.5 MB and
+# Apple Silicon only: the app ships arm64, which keeps the bundle small and
 # avoids cross-compiling for a target nobody asked for.
 swift build -c "$CONFIG" --product Cadence
 BIN=".build/$CONFIG/Cadence"
@@ -13,6 +13,11 @@ APP=".build/Cadence.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Cadence"
+# SwiftPM's release binary keeps local symbols in __LINKEDIT (1.6 MB); stripping
+# them shrinks the shipped executable from ~2.7 MB to ~1.2 MB.
+if [ "$CONFIG" = "release" ]; then
+  strip -x "$APP/Contents/MacOS/Cadence"
+fi
 
 # App icon
 if [ -f Resources/AppIcon.icns ]; then
@@ -34,8 +39,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.cadence.player</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>2.1</string>
+  <key>CFBundleVersion</key><string>21</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>
