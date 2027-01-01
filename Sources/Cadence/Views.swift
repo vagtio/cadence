@@ -751,6 +751,7 @@ struct DownloadRow: View {
       case .done:
         Button("显示") { downloads.reveal(item) }
           .controlSize(.small)
+          .help("在访达中显示文件")
       case .downloading, .queued:
         Button("取消") { downloads.cancel(item) }
           .controlSize(.small)
@@ -771,6 +772,20 @@ struct DownloadRow: View {
       .help("从列表移除")
     }
     .padding(.vertical, 5)
+    .contentShape(Rectangle())
+    .onTapGesture(count: 2) {
+      if item.state == .done { downloads.reveal(item) }
+    }
+    .contextMenu {
+      if item.state == .done {
+        Button("在访达中显示") { downloads.reveal(item) }
+      }
+      if case .failed = item.state {
+        Button("重试") { state.download(item.song, quality: item.quality) }
+      }
+      Divider()
+      Button("删除记录", role: .destructive) { downloads.remove(item) }
+    }
   }
 
   private var isFailed: Bool {
@@ -926,7 +941,11 @@ struct SourceRow: View {
       .buttonStyle(.borderless)
     }
     .padding(.vertical, 5)
-    .onTapGesture(count: 2) { onActivate() }
+    .contentShape(Rectangle())
+    .onTapGesture(count: 2) {
+      if !isActive { onActivate() }
+    }
+    .help(isActive ? "当前音源" : "双击设为当前音源")
   }
 }
 

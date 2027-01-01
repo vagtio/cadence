@@ -5,7 +5,7 @@ enum Brand {
   /// Display name. Change here plus `build-app.sh`'s Info.plist.
   static let name = "Cadence"
   static let chineseName = "韵律"
-  static let version = "2.2.4"
+  static let version = "2.2.5"
   static let tagline = "把喜欢的音乐放在一起"
 }
 

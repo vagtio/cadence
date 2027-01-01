@@ -167,7 +167,11 @@ final class DownloadManager: ObservableObject {
 
   func reveal(_ item: Item) {
     guard let fileURL = item.fileURL else { return }
-    NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    if FileManager.default.fileExists(atPath: fileURL.path) {
+      NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    } else {
+      NSWorkspace.shared.open(fileURL.deletingLastPathComponent())
+    }
   }
 
   func openDirectory() {
