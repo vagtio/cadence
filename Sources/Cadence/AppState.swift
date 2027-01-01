@@ -71,7 +71,7 @@ final class AppState: ObservableObject {
     case otherSources
     case fallback(attempt: ResolveAttempt, result: Result<AttemptSuccess, Error>)
   }
-  enum Section: Hashable { case search, downloads, sources, library, nowPlaying }
+  enum Section: Hashable { case search, downloads, sources }
 
   @Published var section: Section? = .search
   @Published var keyword = "" {
@@ -137,7 +137,6 @@ final class AppState: ObservableObject {
     didSet { UserDefaults.standard.set(playMode.rawValue, forKey: Key.playMode) }
   }
 
-  let library = LibraryStore.shared
   let audio = AudioEngine()
   let lyricPanel = LyricPanelController()
   let downloads = DownloadManager()
@@ -153,12 +152,6 @@ final class AppState: ObservableObject {
   private var searchTask: Task<Void, Never>?
   private var debounceTask: Task<Void, Never>?
   private var idleRelease: Task<Void, Never>?
-  private struct PlayEntry {
-    let song: Song
-    let localPath: String?
-  }
-  private var playContext: [PlayEntry]?
-  private var currentLocalPath: String?
   private let storeDirectory: URL
 
   /// Cached metadata so startup does not have to execute every 音源 script.
@@ -264,8 +257,6 @@ final class AppState: ObservableObject {
       switch stored {
       case "downloads": section = .downloads
       case "sources": section = .sources
-      case "library": section = .library
-      case "nowPlaying": section = .nowPlaying
       default: section = .search
       }
     }
@@ -299,8 +290,6 @@ final class AppState: ObservableObject {
         switch section {
         case .downloads: return "downloads"
         case .sources: return "sources"
-        case .library: return "library"
-        case .nowPlaying: return "nowPlaying"
         default: return "search"
         }
       }.removeDuplicates()
@@ -1002,20 +991,12 @@ final class AppState: ObservableObject {
   // MARK: - playback
 
   func play(_ song: Song) {
-    playContext = nil
-    startPlay(song, localPath: song.platform == .local ? song.localPath : nil)
+    startPlay(song)
   }
 
-  /// Play a library row from its on-disk file while keeping the original song
-  /// identity (platform badge, cover) for completed downloads.
-  func play(_ item: LibraryItem) {
-    playContext = library.items.map { PlayEntry(song: $0.song, localPath: $0.path) }
-    startPlay(item.song, localPath: item.path)
-  }
-
-  private func startPlay(_ song: Song, localPath: String?) {
+  private func startPlay(_ song: Song) {
     playTask?.cancel()
-    playTask = Task { [weak self] in await self?.playAsync(song, localPath: localPath) }
+    playTask = Task { [weak self] in await self?.playAsync(song) }
   }
 
   func cyclePlayMode() {
@@ -1023,12 +1004,9 @@ final class AppState: ObservableObject {
     message = "播放模式：\(playMode.displayName)"
   }
 
-  private func playAsync(_ song: Song, localPath: String?) async {
+
+  private func playAsync(_ song: Song) async {
     guard !Task.isCancelled else { return }
-    if let localPath {
-      await playLocalAsync(song, localPath: localPath)
-      return
-    }
     guard let source = activeSource else {
       message = "请先导入音源脚本"
       return
@@ -1044,7 +1022,6 @@ final class AppState: ObservableObject {
     guard !Task.isCancelled else { return }
     audio.stop()
     persistentNotice = nil
-    currentLocalPath = nil
     currentSong = song
     lyrics = []
     lyricIndex = nil
@@ -1063,7 +1040,7 @@ final class AppState: ObservableObject {
       audio.play(url: resolved.url, title: playing.name)
       updateNowPlaying(playing)
       scheduleIdleRelease()
-      loadLyrics(for: playing, localPath: nil)
+      loadLyrics(for: playing)
     } catch is CancellationError {
       return
     } catch {
@@ -1072,44 +1049,10 @@ final class AppState: ObservableObject {
     }
   }
 
-  private func playLocalAsync(_ song: Song, localPath: String) async {
-    let url = URL(fileURLWithPath: localPath)
-    guard FileManager.default.fileExists(atPath: localPath) else {
-      message = "本地文件已丢失：\(url.lastPathComponent)"
-      return
-    }
-    audio.stop()
-    persistentNotice = nil
-    currentSong = song
-    currentLocalPath = localPath
-    lyrics = []
-    lyricIndex = nil
-    selection = song.id
-    activeQuality = song.platform == .local ? "本地" : "\(song.platform.displayName) · 本地"
-    message = "正在播放：\(song.name)"
-    audio.playFile(url, title: song.name)
-    updateNowPlaying(song)
-    scheduleIdleRelease()
-    loadLyrics(for: song, localPath: localPath)
-  }
-
-  /// Local files prefer sidecar `.lrc` / embedded tags; everything else (and
-  /// files without lyrics) falls back to the cross-source lyrics API.
-  private func loadLyrics(for song: Song, localPath: String?) {
+  private func loadLyrics(for song: Song) {
     Task { [weak self] in
-      var lines: [LyricLine] = []
-      if let localPath {
-        let raw = await MediaProbe.lyricsText(path: localPath)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-          let parsed = LRC.parse(trimmed)
-          lines = parsed.isEmpty ? [LyricLine(time: 0, text: trimmed)] : parsed
-        }
-      }
-      if lines.isEmpty, let fetched = try? await LyricsAPI.fetch(for: song), !fetched.isEmpty {
-        lines = fetched
-      }
-      guard let self, self.currentSong?.id == song.id, !lines.isEmpty else { return }
+      guard let lines = try? await LyricsAPI.fetch(for: song), !lines.isEmpty else { return }
+      guard let self, self.currentSong?.id == song.id else { return }
       self.lyrics = lines
     }
   }
@@ -1119,37 +1062,18 @@ final class AppState: ObservableObject {
     play(song)
   }
 
-  private var currentEntries: [PlayEntry] {
-    if let playContext { return playContext }
-    return songs.map {
-      PlayEntry(song: $0, localPath: $0.platform == .local ? $0.localPath : nil)
-    }
-  }
-
-  private func currentIndex(in entries: [PlayEntry]) -> Int? {
-    guard let current = currentSong else { return nil }
-    if let localPath = currentLocalPath,
-       let index = entries.firstIndex(where: { $0.localPath == localPath && $0.song.id == current.id }) {
-      return index
-    }
-    return entries.firstIndex(where: { $0.song.id == current.id })
-  }
-
   func step(_ offset: Int) {
-    let entries = currentEntries
-    guard !entries.isEmpty else { return }
-    if offset > 0, playMode == .shuffle, entries.count > 1 {
-      let current = currentIndex(in: entries)
-      var pick = Int.random(in: 0..<entries.count)
-      if pick == current { pick = (pick + 1) % entries.count }
-      let entry = entries[pick]
-      startPlay(entry.song, localPath: entry.localPath)
+    guard !songs.isEmpty else { return }
+    if offset > 0, playMode == .shuffle, songs.count > 1 {
+      let current = currentSong.flatMap { song in songs.firstIndex(where: { $0.id == song.id }) }
+      var pick = Int.random(in: 0..<songs.count)
+      if pick == current { pick = (pick + 1) % songs.count }
+      startPlay(songs[pick])
       return
     }
-    let current = currentIndex(in: entries) ?? -1
-    let next = (current + offset + entries.count) % entries.count
-    let entry = entries[next]
-    startPlay(entry.song, localPath: entry.localPath)
+    let current = currentSong.flatMap { song in songs.firstIndex(where: { $0.id == song.id }) } ?? -1
+    let next = (current + offset + songs.count) % songs.count
+    startPlay(songs[next])
   }
 
   /// Called once when the audio drains to the end; honours the play mode.
@@ -1157,17 +1081,13 @@ final class AppState: ObservableObject {
     guard currentSong != nil else { return }
     switch playMode {
     case .loopOne:
-      if let current = currentSong {
-        startPlay(current, localPath: currentLocalPath)
-      }
+      if let current = currentSong { startPlay(current) }
     case .shuffle:
-      let entries = currentEntries
-      guard !entries.isEmpty else { return }
-      let current = currentIndex(in: entries)
-      var pick = Int.random(in: 0..<entries.count)
-      if entries.count > 1, pick == current { pick = (pick + 1) % entries.count }
-      let entry = entries[pick]
-      startPlay(entry.song, localPath: entry.localPath)
+      guard !songs.isEmpty else { return }
+      let current = currentSong.flatMap { song in songs.firstIndex(where: { $0.id == song.id }) }
+      var pick = Int.random(in: 0..<songs.count)
+      if songs.count > 1, pick == current { pick = (pick + 1) % songs.count }
+      startPlay(songs[pick])
     case .loopAll:
       step(1)
     }
@@ -1183,10 +1103,6 @@ final class AppState: ObservableObject {
   // MARK: - download
 
   func download(_ song: Song, quality requested: String? = nil) {
-    guard song.platform != .local else {
-      message = "本地文件无需下载"
-      return
-    }
     message = "准备下载：\(song.name)…"
     Task {
       do {

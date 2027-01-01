@@ -1,10 +1,9 @@
 import AVFoundation
 import Foundation
-import CoreFoundation
 
 /// Byte-level checks borrowed from RuiC-MusicDock's download pipeline: recognise
 /// real containers before trusting a URL, reject error pages / preview clips, and
-/// validate cover images. Also reads local file tags via AVFoundation.
+/// validate cover images.
 enum MediaProbe {
 
   enum ImageKind: String {
@@ -71,124 +70,7 @@ enum MediaProbe {
     return nil
   }
 
-  // MARK: - local tags
-
-  /// Read title/artist/album/duration/embedded artwork/lyrics from a local file.
-  static func readMetadata(path: String) async -> LocalMetadata {
-    var result = LocalMetadata()
-    let url = URL(fileURLWithPath: path)
-    let asset = AVURLAsset(url: url)
-    if let duration = try? await asset.load(.duration), duration.seconds.isFinite {
-      result.duration = max(0, duration.seconds)
-    }
-
-    let common = (try? await asset.load(.commonMetadata)) ?? []
-    for item in common {
-      guard let value = try? await item.load(.value) else { continue }
-      switch item.commonKey {
-      case .commonKeyTitle:
-        if let text = value as? String, !text.isEmpty { result.title = text }
-      case .commonKeyArtist:
-        if let text = value as? String, !text.isEmpty { result.artist = text }
-      case .commonKeyAlbumName:
-        if let text = value as? String, !text.isEmpty { result.album = text }
-      case .commonKeyArtwork:
-        if let data = value as? Data, result.artwork == nil, imageKind(data) != nil {
-          result.artwork = data
-        }
-      default:
-        break
-      }
-    }
-
-    let all = (try? await asset.load(.metadata)) ?? []
-    let lyricIdentifiers: [AVMetadataIdentifier] = [
-      .iTunesMetadataLyrics,
-      .id3MetadataUnsynchronizedLyric,
-      .id3MetadataSynchronizedLyric,
-    ]
-    for identifier in lyricIdentifiers where result.lyrics.isEmpty {
-      let items = AVMetadataItem.metadataItems(from: all, filteredByIdentifier: identifier)
-      for item in items {
-        if let value = try? await item.load(.stringValue),
-           !value.isEmpty {
-          result.lyrics = value
-          break
-        }
-      }
-    }
-    for item in all {
-      let identifier = (item.identifier?.rawValue ?? "").lowercased()
-      if result.lyrics.isEmpty, identifier.contains("lyric") {
-        if let value = try? await item.load(.stringValue),
-           !value.isEmpty {
-          result.lyrics = value
-          continue
-        }
-        if let value = try? await item.load(.value) as? String, !value.isEmpty {
-          result.lyrics = value
-          continue
-        }
-      }
-      let wantsArt = identifier.contains("artwork") || identifier.contains("cover") || identifier.contains("picture")
-      if wantsArt, result.artwork == nil,
-         let value = try? await item.load(.value), let data = value as? Data,
-         imageKind(data) != nil {
-        result.artwork = data
-      }
-    }
-
-    if result.lyrics.isEmpty {
-      result.lyrics = sidecarLyrics(path: path) ?? ""
-    }
-    return result
-  }
-
-  /// Embedded artwork bytes for a local file (used by the cover pipeline).
-  static func artworkData(path: String) async -> Data? {
-    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-    let common = (try? await asset.load(.commonMetadata)) ?? []
-    for item in common where item.commonKey == .commonKeyArtwork {
-      guard let value = try? await item.load(.value), let data = value as? Data,
-            imageKind(data) != nil else { continue }
-      return data
-    }
-    let all = (try? await asset.load(.metadata)) ?? []
-    for item in all {
-      let identifier = (item.identifier?.rawValue ?? "").lowercased()
-      guard identifier.contains("artwork") || identifier.contains("cover") || identifier.contains("picture") else { continue }
-      guard let value = try? await item.load(.value), let data = value as? Data,
-            imageKind(data) != nil else { continue }
-      return data
-    }
-    return nil
-  }
-
-  /// Lyrics for display/embedding: sidecar `.lrc` first (always fresh), then
-  /// embedded tag text.
-  static func lyricsText(path: String) async -> String {
-    if let sidecar = sidecarLyrics(path: path), !sidecar.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return sidecar
-    }
-    let metadata = await readMetadata(path: path)
-    return metadata.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : metadata.lyrics
-  }
-
-  static func sidecarLyrics(path: String) -> String? {
-    let url = URL(fileURLWithPath: path)
-      .deletingPathExtension()
-      .appendingPathExtension("lrc")
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    if let text = String(data: data, encoding: .utf8) { return stripBOM(text) }
-    let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
-      CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-    ))
-    return String(data: data, encoding: gb18030).map(stripBOM)
-  }
-
-  static func stripBOM(_ text: String) -> String {
-    text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
-  }
+  // MARK: - download validation
 
   /// Validates a finished download before it is promoted to its final filename.
   /// Returns a user-facing failure message, or nil when the file looks complete.
@@ -217,13 +99,4 @@ enum MediaProbe {
     }
     return nil
   }
-}
-
-struct LocalMetadata {
-  var title = ""
-  var artist = ""
-  var album = ""
-  var duration: Double = 0
-  var artwork: Data?
-  var lyrics = ""
 }

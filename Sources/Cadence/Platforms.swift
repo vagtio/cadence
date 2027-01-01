@@ -1,7 +1,7 @@
 import Foundation
 
 enum Platform: String, CaseIterable, Identifiable, Sendable, Codable {
-  case kg, wy, kw, tx, local
+  case kg, wy, kw, tx
 
   var id: String { rawValue }
 
@@ -32,7 +32,6 @@ enum MusicSearch {
     case .wy: return try await netease(keyword, limit: limit)
     case .kw: return try await kuwo(keyword, limit: limit)
     case .tx: return try await qq(keyword, limit: limit)
-    case .local: throw SearchError.unavailable("本地文件无需搜索")
     }
   }
 
@@ -231,7 +230,6 @@ enum LyricsAPI {
     case .wy: return try await neteaseRaw(song)
     case .tx: return try await qqRaw(song)
     case .kw: throw SearchError.unavailable("酷我歌词接口不可用")
-    case .local: throw SearchError.unavailable("本地文件歌词走跨源匹配")
     }
   }
 
@@ -334,16 +332,10 @@ enum CoverAPI {
       return await matchedURL(song, size: size)
     case .kw, .tx:
       return await matchedURL(song, size: size)
-    case .local:
-      return nil
     }
   }
 
   static func coverData(for song: Song, size: Int = 500) async -> Data? {
-    if let localPath = song.localPath,
-       let data = await MediaProbe.artworkData(path: localPath), !data.isEmpty {
-      return data
-    }
     if let picture = song.picture, let url = URL(string: picture) {
       let scaled = URL(string: picture + "?param=\(size)y\(size)") ?? url
       if let data = await fetch(scaled) { return data }

@@ -66,10 +66,6 @@ enum SelfTest {
       Task { @MainActor in await audioTest(); exit(0) }
       return
     }
-    if CommandLine.arguments.contains("--library-test") {
-      Task { @MainActor in await libraryTest(); exit(0) }
-      return
-    }
     if CommandLine.arguments.contains("--window-test") {
       DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
         Task { @MainActor in windowTest() }
@@ -561,7 +557,8 @@ enum SelfTest {
       lyrics: lyrics, cover: cover, coverMime: "image/png"
     )
 
-    let manager = DownloadManager(persistsDirectory: false)
+    let historyURL = dir.appendingPathComponent("downloads.json")
+    let manager = DownloadManager(persistsDirectory: false, historyURL: historyURL)
     manager.directory = dir.appendingPathComponent("out", isDirectory: true)
     let song = Song(
       platform: .wy, key: "download-test", name: "测试歌曲", singer: "IU",
@@ -570,6 +567,7 @@ enum SelfTest {
     guard let url = URL(string: "http://127.0.0.1:\(port)/track.flac") else { exit(1) }
     manager.begin(song: song, sourceURL: url, quality: "flac", tags: tags, sidecars: false)
 
+    var finishedFile: URL?
     let deadline = Date().addingTimeInterval(15)
     while Date() < deadline {
       if let item = manager.items.first {
@@ -579,6 +577,7 @@ enum SelfTest {
             log("download FAIL  done without fileURL")
             exit(1)
           }
+          finishedFile = file
           let info = flacSummary(file)
           let commentsOK = info.comments.contains("TITLE=测试歌曲")
             && info.comments.contains("LYRICS=\(lyrics)")
@@ -590,18 +589,53 @@ enum SelfTest {
           let ok = commentsOK && coverOK && audioOK && noSidecars && extrasOK
           log("download result  \(ok ? "PASS" : "FAIL")  file=\(file.lastPathComponent) extras=\(item.extras ?? "-") comments=\(commentsOK) cover=\(coverOK) audio=\(audioOK) sidecars=\(!noSidecars)")
           if !ok { exit(1) }
-          return
         case .failed(let message):
           log("download FAIL  \(message)")
           exit(1)
         default:
           break
         }
+        if finishedFile != nil { break }
       }
       try? await Task.sleep(nanoseconds: 100_000_000)
     }
-    log("download FAIL  timeout")
-    exit(1)
+    guard let file = finishedFile else {
+      log("download FAIL  timeout")
+      exit(1)
+    }
+
+    let reloaded = DownloadManager(persistsDirectory: false, historyURL: historyURL)
+    let historyOK = reloaded.items.count == 1
+      && reloaded.items[0].state == .done
+      && reloaded.items[0].fileURL?.path == file.path
+      && reloaded.items[0].extras == manager.items.first?.extras
+    log("download history \(historyOK ? "PASS" : "FAIL")  items=\(reloaded.items.count)")
+    if !historyOK { exit(1) }
+    reloaded.remove(reloaded.items[0])
+    let afterRemove = DownloadManager(persistsDirectory: false, historyURL: historyURL).items.count
+    log("download remove  \(afterRemove == 0 ? "PASS" : "FAIL")  items=\(afterRemove)")
+    if afterRemove != 0 { exit(1) }
+
+    // A declared 240 s track that actually returns the 1.5 s fixture must be rejected.
+    let preview = DownloadManager(persistsDirectory: false, historyURL: dir.appendingPathComponent("preview.json"))
+    preview.directory = dir.appendingPathComponent("preview-out", isDirectory: true)
+    let previewSong = Song(
+      platform: .wy, key: "preview-test", name: "试听检测", singer: "IU",
+      album: "测试专辑", duration: 240, picture: nil, ids: [:]
+    )
+    preview.begin(song: previewSong, sourceURL: url, quality: "flac", tags: nil, sidecars: false)
+    var previewError: String?
+    let guardDeadline = Date().addingTimeInterval(10)
+    while Date() < guardDeadline {
+      if let item = preview.items.first, case .failed(let message) = item.state {
+        previewError = message
+        break
+      }
+      try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+    let guardOK = previewError?.contains("试听片段") == true
+    log("download guard   \(guardOK ? "PASS" : "FAIL")  message=\(previewError ?? "nil")")
+    if !guardOK { exit(1) }
   }
 
   /// Verifies playlist link parsing (网易云 / QQ / 酷狗 / 酷我) and the batch
@@ -685,144 +719,6 @@ enum SelfTest {
     if !ok { exit(1) }
   }
 
-  /// Verifies the RuiC-MusicDock-derived pieces: payload sniffing/preview guard,
-  /// local tag/sidecar reading, persistent library store and local playback.
-  @MainActor
-  private static func libraryTest() async {
-    var failures: [String] = []
-
-    let id3 = Data("ID3".utf8) + Data(repeating: 0, count: 60)
-    let flacHead = Data("fLaC".utf8) + Data(repeating: 0, count: 60)
-    let html = Data("<html><body>403 Forbidden</body></html>".utf8)
-    let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data(repeating: 0, count: 32)
-    let sniffOK = MediaProbe.audioExtension(prefix: id3) == "mp3"
-      && MediaProbe.audioExtension(prefix: flacHead) == "flac"
-      && MediaProbe.imageKind(png) == .png
-      && MediaProbe.errorPageMarker(prefix: html, contentType: "text/html")
-      && !MediaProbe.errorPageMarker(prefix: flacHead, contentType: nil)
-    log("library sniff   \(sniffOK ? "PASS" : "FAIL")")
-    if !sniffOK { failures.append("sniff") }
-
-    let preview = MediaProbe.validationFailure(
-      songDuration: 240, actualDuration: 30, size: 2_000_000,
-      prefix: id3, contentType: "audio/mpeg"
-    )
-    let validCase = MediaProbe.validationFailure(
-      songDuration: 240, actualDuration: 239, size: 9_000_000,
-      prefix: id3, contentType: "audio/mpeg"
-    )
-    let htmlCase = MediaProbe.validationFailure(
-      songDuration: 240, actualDuration: nil, size: 20_000,
-      prefix: html, contentType: "text/html"
-    )
-    let guardOK = preview?.contains("试听") == true && validCase == nil && htmlCase != nil
-    log("library guard   \(guardOK ? "PASS" : "FAIL")  preview=\(preview ?? "nil") html=\(htmlCase ?? "nil")")
-    if !guardOK { failures.append("guard") }
-
-    let modeOK = PlayMode.loopAll.next == .loopOne
-      && PlayMode.loopOne.next == .shuffle
-      && PlayMode.shuffle.next == .loopAll
-    log("library mode    \(modeOK ? "PASS" : "FAIL")")
-    if !modeOK { failures.append("mode") }
-
-    let dir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("cadence-library-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let wav = dir.appendingPathComponent("in.wav")
-    let m4a = dir.appendingPathComponent("fixture.m4a")
-    let flac = dir.appendingPathComponent("sidecar.flac")
-    let source = "/System/Library/Sounds/Ping.aiff"
-    guard runProcess("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16", source, wav.path]),
-          runProcess("/usr/bin/afconvert", ["-f", "m4af", "-d", "aac", wav.path, m4a.path]),
-          runProcess("/usr/bin/afconvert", ["-f", "flac", "-d", "flac", wav.path, flac.path]) else {
-      log("library fixture FAIL  afconvert could not create fixtures")
-      exit(1)
-    }
-
-    let image = NSImage(size: NSSize(width: 64, height: 64))
-    image.lockFocus()
-    NSColor.systemBlue.setFill()
-    NSRect(x: 0, y: 0, width: 64, height: 64).fill()
-    image.unlockFocus()
-    let cover = NSBitmapImageRep(data: image.tiffRepresentation!)?
-      .representation(using: .png, properties: [:]) ?? Data()
-    let lyrics = "[00:01.00]第一行\n[00:02.00]第二行"
-    let tags = MetadataWriter.Tags(
-      title: "测试标题", artist: "IU", album: "测试专辑",
-      lyrics: lyrics, cover: cover, coverMime: "image/png"
-    )
-    _ = await MetadataWriter.embed(tags, into: m4a)
-    try? lyrics.write(
-      to: flac.deletingPathExtension().appendingPathExtension("lrc"),
-      atomically: true, encoding: .utf8
-    )
-
-    let metadata = await MediaProbe.readMetadata(path: m4a.path)
-    let metaOK = metadata.title == "测试标题" && metadata.artist == "IU"
-      && metadata.album == "测试专辑" && metadata.lyrics == lyrics
-      && metadata.duration > 0.5 && metadata.artwork != nil
-    log("library meta    \(metaOK ? "PASS" : "FAIL")  title=\(metadata.title) artist=\(metadata.artist) dur=\(String(format: "%.1f", metadata.duration)) art=\(metadata.artwork == nil ? 0 : 1)")
-    if !metaOK { failures.append("meta") }
-
-    let sidecar = await MediaProbe.lyricsText(path: flac.path)
-    let sidecarOK = sidecar == lyrics
-    log("library sidecar \(sidecarOK ? "PASS" : "FAIL")  len=\(sidecar.count)")
-    if !sidecarOK { failures.append("sidecar") }
-
-    let flacDuration = await MediaProbe.duration(of: flac) ?? 0
-    let m4aDuration = await MediaProbe.duration(of: m4a) ?? 0
-    let probeOK = flacDuration > 0.5 && m4aDuration > 0.5
-    log("library probe   \(probeOK ? "PASS" : "FAIL")  flac=\(String(format: "%.1f", flacDuration))s m4a=\(String(format: "%.1f", m4aDuration))s")
-    if !probeOK { failures.append("probe") }
-
-    let storeURL = dir.appendingPathComponent("library.json")
-    let store = LibraryStore(fileURL: storeURL)
-    let imported = await store.importFiles([m4a, flac])
-    let importOK = imported.count == 2
-      && imported.allSatisfy { $0.song.platform == .local && FileManager.default.fileExists(atPath: $0.path) }
-    log("library import  \(importOK ? "PASS" : "FAIL")  count=\(imported.count)")
-    if !importOK { failures.append("import") }
-
-    let reloaded = LibraryStore(fileURL: storeURL)
-    let reloadOK = reloaded.items.count == 2 && reloaded.items.contains { $0.song.name == "测试标题" }
-    log("library reload  \(reloadOK ? "PASS" : "FAIL")  count=\(reloaded.items.count)")
-    if !reloadOK { failures.append("reload") }
-    if let first = reloaded.items.first { reloaded.remove(first) }
-    let afterRemove = LibraryStore(fileURL: storeURL).items.count
-    let removeOK = afterRemove == 1
-    log("library remove  \(removeOK ? "PASS" : "FAIL")  count=\(afterRemove)")
-    if !removeOK { failures.append("remove") }
-
-    if let item = imported.first {
-      let state = AppState()
-      state.play(item)
-      let deadline = Date().addingTimeInterval(4)
-      while Date() < deadline && !(state.audio.isPlaying && state.audio.duration > 0) {
-        try? await Task.sleep(nanoseconds: 100_000_000)
-      }
-      let playOK = state.currentSong?.id == item.song.id && state.audio.isPlaying && state.audio.duration > 0.3
-      log("library play    \(playOK ? "PASS" : "FAIL")  playing=\(state.audio.isPlaying) dur=\(String(format: "%.1f", state.audio.duration))")
-      if !playOK { failures.append("play") }
-
-      let lyricsDeadline = Date().addingTimeInterval(1.5)
-      while Date() < lyricsDeadline && state.lyrics.isEmpty {
-        try? await Task.sleep(nanoseconds: 100_000_000)
-      }
-      let lyricsOK = !state.lyrics.isEmpty
-      log("library lyrics  \(lyricsOK ? "PASS" : "FAIL")  lines=\(state.lyrics.count)")
-      if !lyricsOK { failures.append("lyrics") }
-
-      state.audio.stop()
-      let fileAfterStop = FileManager.default.fileExists(atPath: item.path)
-      log("library keep    \(fileAfterStop ? "PASS" : "FAIL")  local file survives stop()")
-      if !fileAfterStop { failures.append("keep") }
-    }
-
-    let ok = failures.isEmpty
-    log("library result  \(ok ? "PASS" : "FAIL")  failures=\(failures)")
-    if !ok { exit(1) }
-  }
 
   /// Verifies the close button hides (instead of destroying) the window and that
   /// the menu-bar path brings the same window back.
@@ -1167,37 +1063,21 @@ extension SelfTest {
     log("snapshot  model: \(state.loadedSources.count) sources, \(state.platform.displayName), \(state.songs.count) songs, \(state.lyrics.count) lyric lines")
 
     await render(
-      ContentView().environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads).environmentObject(state.library),
+      ContentView().environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads),
       size: CGSize(width: 1160, height: 720),
       to: path
     )
     state.section = .sources
     await render(
-      ContentView(isSnapshot: true).environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads).environmentObject(state.library),
+      ContentView(isSnapshot: true).environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads),
       size: CGSize(width: 1160, height: 720),
       to: path.replacingOccurrences(of: ".png", with: "-sources.png")
     )
     state.section = .downloads
     await render(
-      ContentView(isSnapshot: true).environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads).environmentObject(state.library),
+      ContentView(isSnapshot: true).environmentObject(state).environmentObject(state.audio).environmentObject(state.downloads),
       size: CGSize(width: 1160, height: 720),
       to: path.replacingOccurrences(of: ".png", with: "-downloads.png")
-    )
-    state.section = .nowPlaying
-    await render(
-      ContentView(isSnapshot: true)
-        .environmentObject(state).environmentObject(state.audio)
-        .environmentObject(state.downloads).environmentObject(state.library),
-      size: CGSize(width: 1160, height: 720),
-      to: path.replacingOccurrences(of: ".png", with: "-nowplaying.png")
-    )
-    state.section = .library
-    await render(
-      ContentView(isSnapshot: true)
-        .environmentObject(state).environmentObject(state.audio)
-        .environmentObject(state.downloads).environmentObject(state.library),
-      size: CGSize(width: 1160, height: 720),
-      to: path.replacingOccurrences(of: ".png", with: "-library.png")
     )
     // Control experiment: is it the capture path or the view that hides text?
     await render(
@@ -1222,7 +1102,7 @@ extension SelfTest {
     state.section = .search
     await render(
       LyricPanelView().environmentObject(state),
-      size: CGSize(width: 760, height: 190),
+      size: CGSize(width: 520, height: 122),
       to: path.replacingOccurrences(of: ".png", with: "-lyric.png")
     )
     log("snapshot  \(path)")

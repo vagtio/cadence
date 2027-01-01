@@ -7,7 +7,6 @@ extension Platform {
     case .wy: return Color(red: 0.90, green: 0.16, blue: 0.20)
     case .kw: return Color(red: 0.98, green: 0.55, blue: 0.12)
     case .tx: return Color(red: 0.18, green: 0.74, blue: 0.46)
-    case .local: return Color(red: 0.55, green: 0.56, blue: 0.60)
     }
   }
 }
@@ -71,7 +70,6 @@ struct PlatformPicker: View {
 
 struct ContentView: View {
   @EnvironmentObject var state: AppState
-  @EnvironmentObject var library: LibraryStore
   /// Snapshot builds skip the toolbar search field, whose reserved safe area
   /// renders as an empty band when the window toolbar is not part of the capture.
   var isSnapshot = false
@@ -108,11 +106,7 @@ struct ContentView: View {
     List {
       Section("发现") {
         sidebarRow(.search, title: "搜索", symbol: "magnifyingglass")
-        sidebarRow(.nowPlaying, title: "正在播放", symbol: "play.circle")
         sidebarRow(.downloads, title: "下载", symbol: "arrow.down.circle", badge: state.activeDownloadCount)
-      }
-      Section("资料库") {
-        sidebarRow(.library, title: "曲库", symbol: "music.note.list")
       }
       Section("来源") {
         sidebarRow(.sources, title: "音源", symbol: "puzzlepiece.extension")
@@ -195,8 +189,6 @@ struct ContentView: View {
     switch state.section {
     case .downloads: return "下载"
     case .sources: return "音源"
-    case .library: return "曲库"
-    case .nowPlaying: return "正在播放"
     default: return "搜索"
     }
   }
@@ -207,10 +199,6 @@ struct ContentView: View {
       return "\(state.downloadTaskCount) 个任务"
     case .sources:
       return "\(state.loadedSources.count) 个音源"
-    case .library:
-      return "\(library.items.count) 首 · \(String(format: "%.1f MB", Double(library.totalBytes) / 1_048_576))"
-    case .nowPlaying:
-      return state.currentSong?.name ?? ""
     default:
       guard state.currentSong != nil else { return "" }
       return state.audio.isPlaying ? "正在播放" : "已暂停"
@@ -222,8 +210,6 @@ struct ContentView: View {
     switch state.section {
     case .downloads: DownloadsPane()
     case .sources: SourcesPane()
-    case .library: LibraryPane()
-    case .nowPlaying: NowPlayingPane()
     default: SearchPane()
     }
   }
@@ -934,9 +920,6 @@ struct PlayerBar: View {
   var body: some View {
     HStack(spacing: 14) {
       ArtworkView(song: state.currentSong, size: 50, corner: 8, autoLoad: true)
-        .contentShape(Rectangle())
-        .onTapGesture { state.section = .nowPlaying }
-        .help("打开正在播放")
 
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
@@ -945,6 +928,13 @@ struct PlayerBar: View {
             .lineLimit(1)
           if let song = state.currentSong {
             PlatformBadge(platform: song.platform, compact: true)
+            Text(qualityText)
+              .font(.system(size: 9, weight: .medium).monospacedDigit())
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 4)
+              .padding(.vertical, 1)
+              .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
+              .help("当前音质：\(qualityText)")
           }
         }
         Text(subtitle)
@@ -953,8 +943,6 @@ struct PlayerBar: View {
           .lineLimit(1)
       }
       .frame(width: 216, alignment: .leading)
-      .contentShape(Rectangle())
-      .onTapGesture { state.section = .nowPlaying }
 
       HStack(spacing: 10) {
         Button { state.step(-1) } label: {
@@ -1045,7 +1033,7 @@ struct PlayerBar: View {
         Image(systemName: "arrow.down.circle").font(.system(size: 12))
       }
       .buttonStyle(.borderless)
-      .disabled(state.currentSong == nil || state.currentSong?.platform == .local)
+      .disabled(state.currentSong == nil)
       .help("下载当前歌曲")
 
       Toggle(isOn: $state.showLyricPanel) {
@@ -1067,6 +1055,17 @@ struct PlayerBar: View {
     let base = song.album.isEmpty ? song.singer : "\(song.singer) · \(song.album)"
     if audio.isBuffering && !audio.isLoading { return "缓冲中…" }
     return base
+  }
+  private var qualityText: String {
+    switch state.activeQuality.lowercased() {
+    case "flac24bit": return "FLAC 24bit"
+    case "flac": return "无损"
+    case "320k": return "320K"
+    case "192k": return "192K"
+    case "128k": return "128K"
+    case "": return ""
+    default: return state.activeQuality.uppercased()
+    }
   }
 
   private func timeText(_ seconds: TimeInterval) -> String {

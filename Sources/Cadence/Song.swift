@@ -11,8 +11,6 @@ struct Song: Identifiable, Hashable, Codable {
   let picture: String?
   /// Extra id fields some 音源 scripts read (hash / rid / strMediaMid / copyrightId…).
   let ids: [String: String]
-  /// Set for user-imported local files (also used by the cover/lyrics pipeline).
-  var localPath: String? = nil
   var id: String { "\(platform.rawValue)-\(key)" }
 
   var durationText: String {

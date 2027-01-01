@@ -7,6 +7,15 @@ private struct DownloadFailure: LocalizedError {
   init(_ message: String) { self.message = message }
   var errorDescription: String? { message }
 }
+
+/// Persisted record shown on the 下载 page after a restart.
+private struct DownloadRecord: Codable {
+  let song: Song
+  let path: String
+  let size: Int64
+  let quality: String
+  let extras: String?
+}
 /// Downloads resolved 音源 URLs to disk with per-item progress.
 ///
 /// Uses `URLSession.download(for:delegate:)` — chunked, disk-backed, with progress
@@ -43,8 +52,15 @@ final class DownloadManager: ObservableObject {
 
   /// Self-tests and one-off helpers must not overwrite the user's chosen folder.
   private let persistsDirectory: Bool
+  /// JSON file backing the download history; nil for self-test managers.
+  private let historyURL: URL?
 
   private static let directoryKey = "downloadDirectory"
+  private static var defaultHistoryURL: URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? FileManager.default.temporaryDirectory
+    return base.appendingPathComponent("Cadence/downloads.json")
+  }
   private static let log = Logger(subsystem: "dev.cadence.player", category: "download")
   private var tasks: [UUID: Task<Void, Never>] = [:]
   private var queued: [(id: UUID, song: Song, url: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool)] = []
@@ -58,9 +74,10 @@ final class DownloadManager: ObservableObject {
     }
   }
 
-  init(persistsDirectory: Bool = true) {
+  init(persistsDirectory: Bool = true, historyURL: URL? = nil) {
     Migration.runIfNeeded()
     self.persistsDirectory = persistsDirectory
+    self.historyURL = historyURL ?? (persistsDirectory ? Self.defaultHistoryURL : nil)
     let fallback = FileManager.default
       .urls(for: .musicDirectory, in: .userDomainMask).first?
       .appendingPathComponent("Cadence", isDirectory: true)
@@ -75,6 +92,7 @@ final class DownloadManager: ObservableObject {
       let stored = UserDefaults.standard.integer(forKey: "downloadConcurrency")
       if stored > 0 { maxConcurrent = min(6, max(1, stored)) }
     }
+    loadHistory()
   }
 
   var activeCount: Int {
@@ -88,8 +106,8 @@ final class DownloadManager: ObservableObject {
     if items.contains(where: { item in
       guard item.song.id == song.id, item.quality == quality else { return false }
       switch item.state {
-      case .queued, .downloading, .done: return true
-      case .failed: return false
+      case .queued, .downloading: return true
+      case .done, .failed: return false
       }
     }) {
       return
@@ -130,10 +148,13 @@ final class DownloadManager: ObservableObject {
     tasks[item.id] = nil
     items.removeAll { $0.id == item.id }
     drainQueue()
+    drainQueue()
+    saveHistory()
   }
 
   func clearFinished() {
     items.removeAll { $0.state == .done }
+    saveHistory()
   }
 
   func reveal(_ item: Item) {
@@ -164,7 +185,6 @@ final class DownloadManager: ObservableObject {
   }
 
   private func run(identifier: UUID, song: Song, sourceURL: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool) async {
-    let qualityText = items.first(where: { $0.id == identifier })?.quality ?? ""
     update(identifier) { $0.state = .downloading }
     let folder = directory.appendingPathComponent(song.platform.displayName, isDirectory: true)
     do {
@@ -243,11 +263,7 @@ final class DownloadManager: ObservableObject {
         $0.fileURL = destination
         $0.extras = extras
       }
-      if persistsDirectory {
-        _ = LibraryStore.shared.record(
-          song: song, path: destination.path, size: size, quality: qualityText
-        )
-      }
+      saveHistory()
       Self.log.info("downloaded \(destination.lastPathComponent, privacy: .public)")
     } catch is CancellationError {
       update(identifier) { $0.state = .failed("已取消") }
@@ -255,6 +271,43 @@ final class DownloadManager: ObservableObject {
       update(identifier) { $0.state = .failed(error.localizedDescription) }
     }
     tasks[identifier] = nil
+  }
+
+  // MARK: - history
+
+  private func loadHistory() {
+    guard let historyURL, let data = try? Data(contentsOf: historyURL),
+          let records = try? JSONDecoder().decode([DownloadRecord].self, from: data) else { return }
+    let loaded: [Item] = records.compactMap { record in
+      guard FileManager.default.fileExists(atPath: record.path) else { return nil }
+      var item = Item(song: record.song, quality: record.quality)
+      item.state = .done
+      item.progress = 1
+      item.fileURL = URL(fileURLWithPath: record.path)
+      item.bytes = record.size
+      item.extras = record.extras
+      return item
+    }
+    items.append(contentsOf: loaded)
+  }
+
+  private func saveHistory() {
+    guard let historyURL else { return }
+    let records: [DownloadRecord] = items.compactMap { item in
+      guard item.state == .done, let fileURL = item.fileURL else { return nil }
+      return DownloadRecord(
+        song: item.song, path: fileURL.path, size: item.bytes,
+        quality: item.quality, extras: item.extras
+      )
+    }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(records) else { return }
+    try? FileManager.default.createDirectory(
+      at: historyURL.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    try? data.write(to: historyURL, options: .atomic)
   }
 
   private func update(_ identifier: UUID, _ mutate: (inout Item) -> Void) {
