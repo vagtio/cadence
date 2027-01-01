@@ -49,7 +49,7 @@
 
 ### 下载安装包（Apple Silicon）
 
-1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-2.2.2-arm64.dmg`
+1. 到 [Releases](https://github.com/vagtio/cadence/releases/latest) 下载 `Cadence-2.2.3-arm64.dmg`
 2. 打开 DMG，把 Cadence 拖到旁边的 Applications
 3. **首次打开若被系统拦截**：右键点 App → 打开（ad-hoc 签名，未公证）
 

@@ -417,7 +417,7 @@ struct SearchPane: View {
         .lineLimit(1)
       Spacer(minLength: 8)
       if let song = state.currentSong {
-        Text("\(song.platform.displayName) · \(audio.detectedQuality ?? QualityLabel.short(state.activeQuality))")
+        Text("\(song.platform.displayName) · \(audio.detectedQuality ?? (audio.isLoading ? "检测中…" : QualityLabel.short(state.activeQuality)))")
           .font(.system(size: 11))
           .foregroundStyle(.tertiary)
           .lineLimit(1)
@@ -709,13 +709,15 @@ struct DownloadRow: View {
             .font(.system(size: 13))
             .lineLimit(1)
           PlatformBadge(platform: item.song.platform, compact: true)
-          Text(item.displayQuality)
-            .font(.system(size: 10, weight: .medium).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
-            .help(qualityHelp)
+          if item.state == .done, let actual = item.actualQuality {
+            Text(actual)
+              .font(.system(size: 10, weight: .medium).monospacedDigit())
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 4)
+              .padding(.vertical, 1)
+              .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
+              .help(qualityHelp)
+          }
         }
         if item.state == .downloading {
           if item.totalBytes > 0 {
@@ -950,13 +952,15 @@ struct PlayerBar: View {
             .lineLimit(1)
           if let song = state.currentSong {
             PlatformBadge(platform: song.platform, compact: true)
-            Text(qualityText)
-              .font(.system(size: 9, weight: .medium).monospacedDigit())
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 4)
-              .padding(.vertical, 1)
-              .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
-              .help(qualityHelp)
+            if !qualityText.isEmpty {
+              Text(qualityText)
+                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
+                .help(qualityHelp)
+            }
           }
         }
         Text(subtitle)
@@ -1080,6 +1084,7 @@ struct PlayerBar: View {
   }
   private var qualityText: String {
     if let actual = audio.detectedQuality, !actual.isEmpty { return actual }
+    if audio.isLoading { return "" }
     return QualityLabel.short(state.activeQuality)
   }
 
@@ -1087,6 +1092,7 @@ struct PlayerBar: View {
     if let actual = audio.detectedQuality, !actual.isEmpty {
       return "实际音质：\(actual)（请求 \(QualityLabel.short(state.activeQuality))）"
     }
+    if audio.isLoading { return "正在检测音质…" }
     return "当前音质：\(qualityText)"
   }
 
