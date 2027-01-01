@@ -586,8 +586,10 @@ enum SelfTest {
           let sidecar = file.deletingPathExtension().appendingPathExtension("lrc")
           let noSidecars = !FileManager.default.fileExists(atPath: sidecar.path)
           let extrasOK = item.extras?.contains("已内嵌封面与歌词") ?? false
-          let ok = commentsOK && coverOK && audioOK && noSidecars && extrasOK
-          log("download result  \(ok ? "PASS" : "FAIL")  file=\(file.lastPathComponent) extras=\(item.extras ?? "-") comments=\(commentsOK) cover=\(coverOK) audio=\(audioOK) sidecars=\(!noSidecars)")
+          let qualityOK = item.actualQuality?.hasPrefix("FLAC") == true
+            && item.displayQuality == item.actualQuality
+          let ok = commentsOK && coverOK && audioOK && noSidecars && extrasOK && qualityOK
+          log("download result  \(ok ? "PASS" : "FAIL")  file=\(file.lastPathComponent) actual=\(item.actualQuality ?? "-") extras=\(item.extras ?? "-") comments=\(commentsOK) cover=\(coverOK) audio=\(audioOK) sidecars=\(!noSidecars) quality=\(qualityOK)")
           if !ok { exit(1) }
         case .failed(let message):
           log("download FAIL  \(message)")
@@ -926,12 +928,14 @@ enum SelfTest {
     )
     manager.begin(song: song, sourceURL: url, quality: quality, tags: tags)
     let deadline = Date().addingTimeInterval(60)
+    var sawProgress = false
     while Date() < deadline {
       if let item = manager.items.first {
+        if item.state == .downloading, item.bytes > 0 || item.progress > 0 { sawProgress = true }
         switch item.state {
         case .done:
           let size = (try? FileManager.default.attributesOfItem(atPath: item.fileURL?.path ?? "")[.size] as? Int64) ?? 0
-          log(String(format: "   download %@  %.1f MB  %@", item.fileURL?.lastPathComponent ?? "", Double(size) / 1_048_576, item.extras ?? "-"))
+          log(String(format: "   download %@  %.1f MB  actual=%@  progress=%@  %@", item.fileURL?.lastPathComponent ?? "", Double(size) / 1_048_576, item.actualQuality ?? "-", sawProgress ? "yes" : "no", item.extras ?? "-"))
           return item.fileURL
         case .failed(let message):
           log("   download FAIL  \(message)")

@@ -99,4 +99,200 @@ enum MediaProbe {
     }
     return nil
   }
+  // MARK: - actual quality
+
+  /// Describes what an audio payload really is, rather than trusting the quality
+  /// token an 音源 script was asked for. 音源 scripts routinely fall back to MP3
+  /// when the requested lossless version does not exist upstream.
+  struct AudioQuality {
+    let family: String
+    let bitDepth: Int?
+    let sampleRate: Double?
+    let bitrateKbps: Int?
+
+    var label: String {
+      switch family {
+      case "flac":
+        return bitDepth.map { "FLAC \($0)bit" } ?? "FLAC"
+      case "mp3":
+        return bitrateKbps.map { "MP3 \($0)K" } ?? "MP3"
+      case "aac":
+        return bitrateKbps.map { "AAC \($0)K" } ?? "AAC"
+      case "alac":
+        return bitDepth.map { "ALAC \($0)bit" } ?? "ALAC"
+      case "ogg":
+        return bitrateKbps.map { "OGG \($0)K" } ?? "OGG"
+      case "m4a":
+        return "M4A"
+      case "wav":
+        return "WAV"
+      case "aiff":
+        return "AIFF"
+      case "ape":
+        return "APE"
+      default:
+        return family.uppercased()
+      }
+    }
+  }
+
+  static func audioQuality(
+    of url: URL,
+    file: AVAudioFile? = nil,
+    duration: Double? = nil,
+    fileSize: Int64? = nil
+  ) -> String? {
+    inspectAudioQuality(of: url, file: file, duration: duration, fileSize: fileSize)?.label
+  }
+
+  static func inspectAudioQuality(
+    of url: URL,
+    file: AVAudioFile? = nil,
+    duration: Double? = nil,
+    fileSize: Int64? = nil
+  ) -> AudioQuality? {
+    let prefix = readPrefix(of: url, count: 64)
+    guard !prefix.isEmpty else { return nil }
+    let size = fileSize
+      ?? Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    let probeFile = file ?? (try? AVAudioFile(forReading: url))
+    let formatID = (probeFile?.fileFormat.settings[AVFormatIDKey] as? UInt32) ?? 0
+    let fileSampleRate = probeFile?.fileFormat.sampleRate
+    let actualDuration = duration ?? {
+      guard let probeFile, probeFile.fileFormat.sampleRate > 0 else { return nil }
+      let seconds = Double(probeFile.length) / probeFile.fileFormat.sampleRate
+      return seconds.isFinite && seconds > 0 ? seconds : nil
+    }()
+    let ext = audioExtension(prefix: prefix)
+
+    let family: String
+    switch formatID {
+    case kAudioFormatFLAC:
+      family = "flac"
+    case kAudioFormatMPEGLayer3:
+      family = "mp3"
+    case kAudioFormatAppleLossless:
+      family = "alac"
+    case kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2,
+         kAudioFormatMPEG4AAC_LD, kAudioFormatMPEG4AAC_ELD:
+      family = "aac"
+    case kAudioFormatOpus:
+      family = "ogg"
+    default:
+      switch ext {
+      case "flac": family = "flac"
+      case "mp3": family = "mp3"
+      case "m4a": family = "m4a"
+      case "ogg": family = "ogg"
+      case "wav": family = "wav"
+      case "aiff": family = "aiff"
+      case "ape": family = "ape"
+      default: return nil
+      }
+    }
+
+    var bitDepth: Int?
+    var sampleRate = fileSampleRate
+    var bitrateKbps: Int?
+
+    if family == "flac" {
+      if let info = flacStreamInfo(prefix) {
+        bitDepth = info.bits
+        if let rate = info.sampleRate { sampleRate = rate }
+      }
+    } else if family == "alac" {
+      if let description = probeFile?.fileFormat.description,
+         let range = description.range(of: #"from \d+-bit source"#, options: .regularExpression) {
+        let digits = description[range].filter(\.isNumber)
+        if let bits = Int(digits) { bitDepth = bits }
+      }
+    } else if family == "mp3" {
+      if let info = mp3FrameInfo(of: url, prefix: prefix) {
+        bitrateKbps = info.bitrate
+        if sampleRate == nil { sampleRate = info.sampleRate }
+      }
+      if bitrateKbps == nil, size > 0, let actualDuration, actualDuration > 0 {
+        bitrateKbps = roundedBitrate(Double(size) * 8 / actualDuration / 1000)
+      }
+    } else if family == "aac" || family == "ogg" {
+      if size > 0, let actualDuration, actualDuration > 0 {
+        bitrateKbps = roundedBitrate(Double(size) * 8 / actualDuration / 1000)
+      }
+    }
+
+    return AudioQuality(
+      family: family, bitDepth: bitDepth, sampleRate: sampleRate, bitrateKbps: bitrateKbps
+    )
+  }
+
+  private static func readPrefix(of url: URL, count: Int) -> Data {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+    defer { try? handle.close() }
+    return (try? handle.read(upToCount: count)) ?? Data()
+  }
+
+  private static func readBytes(of url: URL, offset: UInt64, count: Int) -> Data {
+    guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+    defer { try? handle.close() }
+    do {
+      try handle.seek(toOffset: offset)
+      return try handle.read(upToCount: count) ?? Data()
+    } catch {
+      return Data()
+    }
+  }
+
+  private static func flacStreamInfo(_ prefix: Data) -> (bits: Int?, sampleRate: Double?)? {
+    guard prefix.count >= 26, prefix.prefix(4) == Data("fLaC".utf8) else { return nil }
+    let bytes = [UInt8](prefix.prefix(26))
+    let sampleRate = (Int(bytes[18]) << 12) | (Int(bytes[19]) << 4) | (Int(bytes[20]) >> 4)
+    let bits = ((Int(bytes[20] & 0x01) << 4) | (Int(bytes[21]) >> 4)) + 1
+    return (bits, sampleRate > 0 ? Double(sampleRate) : nil)
+  }
+
+  private static func mp3FrameInfo(of url: URL, prefix: Data) -> (bitrate: Int, sampleRate: Double)? {
+    let bytes = [UInt8](prefix)
+    var offset = 0
+    if bytes.count >= 10, bytes[0] == 0x49, bytes[1] == 0x44, bytes[2] == 0x33 {
+      let tagSize = (Int(bytes[6] & 0x7F) << 21) | (Int(bytes[7] & 0x7F) << 14)
+        | (Int(bytes[8] & 0x7F) << 7) | Int(bytes[9] & 0x7F)
+      offset = 10 + tagSize
+      if bytes[5] & 0x10 != 0 { offset += 10 }
+      let header = [UInt8](readBytes(of: url, offset: UInt64(offset), count: 4))
+      if let info = parseMP3Header(header) { return info }
+      return nil
+    }
+    while offset + 4 <= bytes.count {
+      if let info = parseMP3Header(Array(bytes[offset..<(offset + 4)])) { return info }
+      offset += 1
+    }
+    return nil
+  }
+
+  private static func parseMP3Header(_ bytes: [UInt8]) -> (bitrate: Int, sampleRate: Double)? {
+    guard bytes.count >= 4,
+          bytes[0] == 0xFF, (bytes[1] & 0xE0) == 0xE0 else { return nil }
+    let version = (bytes[1] >> 3) & 0x03
+    let layer = (bytes[1] >> 1) & 0x03
+    let bitrateIndex = Int((bytes[2] >> 4) & 0x0F)
+    let sampleRateIndex = Int((bytes[2] >> 2) & 0x03)
+    guard layer == 1, bitrateIndex > 0, bitrateIndex < 15, sampleRateIndex < 3 else { return nil }
+    let mpeg1: [Int] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    let mpeg2: [Int] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+    let bitrate = version == 3 ? mpeg1[bitrateIndex] : mpeg2[bitrateIndex]
+    let rates: [Double]
+    if version == 3 {
+      rates = [44_100, 48_000, 32_000]
+    } else if version == 2 {
+      rates = [22_050, 24_000, 16_000]
+    } else {
+      rates = [11_025, 12_000, 8_000]
+    }
+    return (bitrate, rates[sampleRateIndex])
+  }
+
+  private static func roundedBitrate(_ kbps: Double) -> Int {
+    let standard: [Int] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    return standard.min(by: { abs(Double($0) - kbps) < abs(Double($1) - kbps) }) ?? Int(kbps.rounded())
+  }
 }

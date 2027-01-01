@@ -9,6 +9,25 @@ enum Platform: String, CaseIterable, Identifiable, Sendable, Codable {
   static let qualityOrder = ["flac24bit", "flac", "320k", "128k"]
 }
 
+/// Short badge text for the quality token requested from an 音源 script.
+/// `MediaProbe.audioQuality` returns already-formatted labels for real files.
+enum QualityLabel {
+  static func short(_ quality: String) -> String {
+    switch quality.lowercased() {
+    case "flac24bit": return "FLAC 24bit"
+    case "flac": return "无损"
+    case "320k": return "320K"
+    case "192k": return "192K"
+    case "128k": return "128K"
+    case "hires": return "Hi-Res"
+    case "master": return "母带"
+    case "atmos": return "全景声"
+    case "": return ""
+    default: return quality.uppercased()
+    }
+  }
+}
+
 enum SearchError: LocalizedError {
   case unavailable(String)
   case empty

@@ -20,6 +20,9 @@ final class AudioEngine: NSObject, ObservableObject {
   @Published private(set) var duration: TimeInterval = 0
   @Published private(set) var position: TimeInterval = 0
   @Published private(set) var progress: Double = 0
+  /// Real format of the stream after parsing (e.g. "MP3 320K"), independent of
+  /// the quality token requested from the 音源 script.
+  @Published private(set) var detectedQuality: String?
   /// Incremented once when a track drains to the end (drives play mode).
   @Published private(set) var completionCount = 0
   @Published var volume: Float = (UserDefaults.standard.object(forKey: "playerVolume") as? Float) ?? 0.85 {
@@ -211,6 +214,7 @@ final class AudioEngine: NSObject, ObservableObject {
 
   private func reset() {
     running = false
+    detectedQuality = nil
     eofReached = false
     endedFired = false
     ownsTempFile = false
@@ -332,6 +336,11 @@ final class AudioEngine: NSObject, ObservableObject {
     }
 
     streamSampleRate = audioFile.processingFormat.sampleRate
+    let streamDuration = audioFile.fileFormat.sampleRate > 0
+      ? Double(audioFile.length) / audioFile.fileFormat.sampleRate : 0
+    detectedQuality = MediaProbe.audioQuality(
+      of: fileURL, file: audioFile, duration: streamDuration > 0 ? streamDuration : nil
+    )
     updateDurationEstimate(fileLength: audioFile.length, complete: fileComplete)
     guard prepareGraph(for: audioFile.processingFormat) else {
       isLoading = false

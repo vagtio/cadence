@@ -270,6 +270,7 @@ final class SearchUIState: ObservableObject {
 
 struct SearchPane: View {
   @EnvironmentObject var state: AppState
+  @EnvironmentObject var audio: AudioEngine
   @StateObject private var ui = SearchUIState()
 
   var body: some View {
@@ -416,7 +417,7 @@ struct SearchPane: View {
         .lineLimit(1)
       Spacer(minLength: 8)
       if let song = state.currentSong {
-        Text("\(song.platform.displayName) · \(state.activeQuality)")
+        Text("\(song.platform.displayName) · \(audio.detectedQuality ?? QualityLabel.short(state.activeQuality))")
           .font(.system(size: 11))
           .foregroundStyle(.tertiary)
           .lineLimit(1)
@@ -708,24 +709,33 @@ struct DownloadRow: View {
             .font(.system(size: 13))
             .lineLimit(1)
           PlatformBadge(platform: item.song.platform, compact: true)
-          Text(item.quality)
+          Text(item.displayQuality)
             .font(.system(size: 10, weight: .medium).monospacedDigit())
             .foregroundStyle(.secondary)
             .padding(.horizontal, 4)
             .padding(.vertical, 1)
             .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
+            .help(qualityHelp)
         }
         if item.state == .downloading {
-          GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-              Capsule().fill(Color.primary.opacity(0.10))
-              Capsule()
-                .fill(Color.accentColor)
-                .frame(width: max(2, geometry.size.width * item.progress))
+          if item.totalBytes > 0 {
+            GeometryReader { geometry in
+              ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                Capsule()
+                  .fill(Color.accentColor)
+                  .frame(width: max(2, geometry.size.width * item.progress))
+              }
             }
+            .frame(height: 3)
+            .padding(.trailing, 60)
+            .animation(.linear(duration: 0.12), value: item.progress)
+          } else {
+            ProgressView()
+              .progressViewStyle(.linear)
+              .controlSize(.mini)
+              .padding(.trailing, 60)
           }
-          .frame(height: 3)
-          .padding(.trailing, 60)
         }
         Text(detail)
           .font(.system(size: 11))
@@ -770,12 +780,24 @@ struct DownloadRow: View {
     switch item.state {
     case .queued: return "排队中"
     case .downloading:
-      return String(format: "%.1f MB · %d%%", Double(item.bytes) / 1_048_576, Int(item.progress * 100))
+      let downloaded = Double(item.bytes) / 1_048_576
+      if item.totalBytes > 0 {
+        let total = Double(item.totalBytes) / 1_048_576
+        return String(format: "%.1f / %.1f MB · %d%%", downloaded, total, Int(item.progress * 100))
+      }
+      return String(format: "%.1f MB · 下载中", downloaded)
     case .done:
       let name = item.fileURL?.lastPathComponent ?? "已完成"
       return item.extras.map { "\(name) · \($0)" } ?? name
     case .failed(let message): return message
     }
+  }
+
+  private var qualityHelp: String {
+    if let actual = item.actualQuality {
+      return "实际音质：\(actual)（请求 \(QualityLabel.short(item.quality))）"
+    }
+    return "请求音质：\(QualityLabel.short(item.quality))"
   }
 }
 
@@ -934,7 +956,7 @@ struct PlayerBar: View {
               .padding(.horizontal, 4)
               .padding(.vertical, 1)
               .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.07)))
-              .help("当前音质：\(qualityText)")
+              .help(qualityHelp)
           }
         }
         Text(subtitle)
@@ -1057,15 +1079,15 @@ struct PlayerBar: View {
     return base
   }
   private var qualityText: String {
-    switch state.activeQuality.lowercased() {
-    case "flac24bit": return "FLAC 24bit"
-    case "flac": return "无损"
-    case "320k": return "320K"
-    case "192k": return "192K"
-    case "128k": return "128K"
-    case "": return ""
-    default: return state.activeQuality.uppercased()
+    if let actual = audio.detectedQuality, !actual.isEmpty { return actual }
+    return QualityLabel.short(state.activeQuality)
+  }
+
+  private var qualityHelp: String {
+    if let actual = audio.detectedQuality, !actual.isEmpty {
+      return "实际音质：\(actual)（请求 \(QualityLabel.short(state.activeQuality))）"
     }
+    return "当前音质：\(qualityText)"
   }
 
   private func timeText(_ seconds: TimeInterval) -> String {

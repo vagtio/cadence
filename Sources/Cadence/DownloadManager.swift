@@ -14,13 +14,16 @@ private struct DownloadRecord: Codable {
   let path: String
   let size: Int64
   let quality: String
+  let actualQuality: String?
   let extras: String?
 }
 /// Downloads resolved 音源 URLs to disk with per-item progress.
 ///
-/// Uses `URLSession.download(for:delegate:)` — chunked, disk-backed, with progress
-/// from the URLSession delegate. (Iterating `bytes(for:)` byte by byte is far too
-/// slow for the 20–50 MB FLAC files these 音源 return.)
+/// A per-download `URLSession` with a session-level `URLSessionDownloadDelegate`
+/// is used instead of `URLSession.shared.download(for:)`: the shared async API
+/// never delivers `didWriteData` callbacks to a task delegate, so the UI was
+/// stuck at 0% until the file finished. (Iterating `bytes(for:)` byte by byte is
+/// far too slow for the 20–50 MB FLAC files these 音源 return.)
 @MainActor
 final class DownloadManager: ObservableObject {
 
@@ -39,9 +42,14 @@ final class DownloadManager: ObservableObject {
     var progress: Double = 0
     var fileURL: URL?
     var bytes: Int64 = 0
+    var totalBytes: Int64 = 0
+    /// Quality detected from the finished file (e.g. "MP3 320K"), as opposed to
+    /// the token requested from the 音源 script (which may silently fall back).
+    var actualQuality: String?
     /// Human readable note about what was written (embedded tags or sidecars).
     var extras: String?
 
+    var displayQuality: String { actualQuality ?? QualityLabel.short(quality) }
     var isFinished: Bool { state == .done }
   }
 
@@ -186,32 +194,39 @@ final class DownloadManager: ObservableObject {
 
   private func run(identifier: UUID, song: Song, sourceURL: URL, tags: MetadataWriter.Tags?, sidecars: Bool, embed: Bool) async {
     update(identifier) { $0.state = .downloading }
-    let folder = directory.appendingPathComponent(song.platform.displayName, isDirectory: true)
+    let folder = directory
     do {
       try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
       var request = URLRequest(url: sourceURL)
       request.timeoutInterval = 60
+      let staged = FileManager.default.temporaryDirectory
+        .appendingPathComponent("cadence-download-\(identifier.uuidString).tmp")
+      try? FileManager.default.removeItem(at: staged)
+      defer {
+        if FileManager.default.fileExists(atPath: staged.path) {
+          try? FileManager.default.removeItem(at: staged)
+        }
+      }
+
       let throttle = ProgressThrottle()
-      let delegate = ProgressDelegate { [weak self] written, expected in
-        guard let self, let update = throttle.accept(written: written, expected: expected) else { return }
-        Task { @MainActor in
-          self.update(identifier) {
-            $0.progress = update.progress
-            $0.bytes = update.bytes
+      let (temporary, http) = try await Self.fetch(
+        request: request,
+        destination: staged,
+        onProgress: { [weak self] written, expected in
+          guard let self, let update = throttle.accept(written: written, expected: expected) else { return }
+          Task { @MainActor in
+            self.update(identifier) {
+              $0.progress = update.progress
+              $0.bytes = update.bytes
+              if update.total > 0 { $0.totalBytes = update.total }
+            }
           }
         }
-      }
-
-      let (temporary, response) = try await URLSession.shared.download(for: request, delegate: delegate)
+      )
       try Task.checkCancellation()
-      defer {
-        if FileManager.default.fileExists(atPath: temporary.path) {
-          try? FileManager.default.removeItem(at: temporary)
-        }
-      }
 
-      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+      guard (200..<300).contains(http.statusCode) else {
         throw URLError(.badServerResponse)
       }
       let contentType = http.value(forHTTPHeaderField: "Content-Type")
@@ -235,6 +250,9 @@ final class DownloadManager: ObservableObject {
         try? FileManager.default.removeItem(at: destination)
       }
       try FileManager.default.moveItem(at: temporary, to: destination)
+      let detectedQuality = MediaProbe.audioQuality(
+        of: destination, duration: actual, fileSize: size
+      )
       var extras: String?
       if let tags {
         let hasLyrics = !(tags.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -259,8 +277,10 @@ final class DownloadManager: ObservableObject {
       update(identifier) {
         $0.progress = 1
         $0.bytes = size
+        $0.totalBytes = size
         $0.state = .done
         $0.fileURL = destination
+        $0.actualQuality = detectedQuality
         $0.extras = extras
       }
       saveHistory()
@@ -283,8 +303,10 @@ final class DownloadManager: ObservableObject {
       var item = Item(song: record.song, quality: record.quality)
       item.state = .done
       item.progress = 1
-      item.fileURL = URL(fileURLWithPath: record.path)
+      let fileURL = URL(fileURLWithPath: record.path)
+      item.fileURL = fileURL
       item.bytes = record.size
+      item.actualQuality = record.actualQuality ?? MediaProbe.audioQuality(of: fileURL)
       item.extras = record.extras
       return item
     }
@@ -297,7 +319,7 @@ final class DownloadManager: ObservableObject {
       guard item.state == .done, let fileURL = item.fileURL else { return nil }
       return DownloadRecord(
         song: item.song, path: fileURL.path, size: item.bytes,
-        quality: item.quality, extras: item.extras
+        quality: item.quality, actualQuality: item.actualQuality, extras: item.extras
       )
     }
     let encoder = JSONEncoder()
@@ -321,21 +343,51 @@ final class DownloadManager: ObservableObject {
   /// displayed percentage actually changes (max ~100 updates per file).
   private final class ProgressThrottle {
     private var lastPercent = -1
+    private var lastStep = -1
 
-    func accept(written: Int64, expected: Int64) -> (progress: Double, bytes: Int64)? {
-      guard expected > 0 else { return nil }
-      let percent = Int(Double(written) / Double(expected) * 100)
-      guard percent != lastPercent else { return nil }
-      lastPercent = percent
-      return (min(0.99, Double(written) / Double(expected)), written)
+    func accept(written: Int64, expected: Int64) -> (progress: Double, bytes: Int64, total: Int64)? {
+      if expected > 0 {
+        let percent = Int(Double(written) / Double(expected) * 100)
+        guard percent != lastPercent else { return nil }
+        lastPercent = percent
+        return (min(0.99, Double(written) / Double(expected)), written, expected)
+      }
+      // No Content-Length (chunked response): still refresh bytes every 256 KB.
+      let step = Int(written / 262_144)
+      guard step != lastStep else { return nil }
+      lastStep = step
+      return (0, written, 0)
     }
   }
 
-  private final class ProgressDelegate: NSObject, URLSessionDownloadDelegate {
+  /// Runs one download on its own session so the session-level delegate actually
+  /// receives `didWriteData` callbacks. `URLSession.shared.download(for:delegate:)`
+  /// ignores task delegates for progress; this bridges the classic task delegate
+  /// to async/await and moves the finished file out before URLSession deletes it.
+  private final class StreamDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destination: URL
     private let onProgress: (Int64, Int64) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(URL, HTTPURLResponse), Error>?
+    private var completed: Result<(URL, HTTPURLResponse), Error>?
+    private var downloadedFile: URL?
+    private var httpResponse: HTTPURLResponse?
+    private var failure: Error?
 
-    init(onProgress: @escaping (Int64, Int64) -> Void) {
+    init(destination: URL, onProgress: @escaping (Int64, Int64) -> Void) {
+      self.destination = destination
       self.onProgress = onProgress
+    }
+
+    func attach(_ continuation: CheckedContinuation<(URL, HTTPURLResponse), Error>) {
+      lock.lock()
+      if let completed {
+        lock.unlock()
+        continuation.resume(with: completed)
+      } else {
+        self.continuation = continuation
+        lock.unlock()
+      }
     }
 
     func urlSession(
@@ -348,8 +400,70 @@ final class DownloadManager: ObservableObject {
       onProgress(totalBytesWritten, totalBytesExpectedToWrite)
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-      // `download(for:delegate:)` returns the file; nothing to do here.
+    func urlSession(
+      _ session: URLSession,
+      downloadTask: URLSessionDownloadTask,
+      didFinishDownloadingTo location: URL
+    ) {
+      do {
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: location, to: destination)
+        lock.lock()
+        downloadedFile = destination
+        httpResponse = downloadTask.response as? HTTPURLResponse
+        lock.unlock()
+      } catch {
+        lock.lock()
+        failure = error
+        lock.unlock()
+      }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      let outcome: Result<(URL, HTTPURLResponse), Error>
+      lock.lock()
+      if let error {
+        let mapped: Error = (error as? URLError)?.code == .cancelled ? CancellationError() : error
+        outcome = .failure(mapped)
+      } else if let failure {
+        outcome = .failure(failure)
+      } else if let downloadedFile, let httpResponse {
+        outcome = .success((downloadedFile, httpResponse))
+      } else {
+        outcome = .failure(URLError(.badServerResponse))
+      }
+      completed = outcome
+      let pending = continuation
+      continuation = nil
+      lock.unlock()
+      if let pending {
+        switch outcome {
+        case .success(let value): pending.resume(returning: value)
+        case .failure(let error): pending.resume(throwing: error)
+        }
+      }
+    }
+  }
+
+  private static func fetch(
+    request: URLRequest,
+    destination: URL,
+    onProgress: @escaping (Int64, Int64) -> Void
+  ) async throws -> (URL, HTTPURLResponse) {
+    let delegate = StreamDelegate(destination: destination, onProgress: onProgress)
+    let configuration = URLSessionConfiguration.default
+    configuration.timeoutIntervalForRequest = 60
+    configuration.timeoutIntervalForResource = 600
+    let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    let task = session.downloadTask(with: request)
+    defer { session.finishTasksAndInvalidate() }
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        delegate.attach(continuation)
+        task.resume()
+      }
+    } onCancel: {
+      task.cancel()
     }
   }
 
